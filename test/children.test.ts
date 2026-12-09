@@ -456,6 +456,31 @@ describe("children", { timeout: 90_000 }, () => {
     forgetFailures();
   });
 
+  it("wakes the main agent for its stopped children after the gateway died between keeping that wake and handing it over", async () => {
+    await setUp({ moreModels: true, timeScale: 0.01 });
+    helperSpent = true;
+    gateway.say("general", "alice", `@${ME} please research on fake/helper`);
+    await waitFor(() => reports().length === 1, { what: "the failure's report" });
+
+    // The next wake is the one for the children back: its row is written, then the process dies before the agent has it.
+    gateway.crashBeforeNextSubmit();
+    helperSpent = false;
+    await gateway.exited();
+    const rows = gateway.query<{ id: string; submission: string | null }>("SELECT id, submission FROM bot_wakes WHERE reason = 'model'");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.submission).toBeNull();
+    expect(wakes(model).some((wake) => wake.startsWith("[wake] fake/helper answers again"))).toBe(false);
+
+    // After the start, the model is checked again and answers: the agent hears of its children once, with that wake's ID.
+    await gateway.start();
+    await waitFor(() => wakes(model).some((wake) => wake.startsWith("[wake] fake/helper answers again")), { what: "the wake after the restart", timeout: 20_000 });
+    await waitFor(() => gateway.query("SELECT 1 AS x FROM bot_wakes WHERE reason = 'model' AND submission IS NOT NULL").length === 1, { what: "its submission" });
+    expect(gateway.query<{ id: string }>("SELECT id FROM bot_wakes WHERE reason = 'model'").map((row) => row.id)).toEqual([rows[0]!.id]);
+    await pause(1_000);
+    expect(wakes(model).filter((each) => each.startsWith("[wake] fake/helper answers again"))).toHaveLength(1);
+    forgetFailures();
+  });
+
   it("starts no child on a model that is not signed in or unknown, and says why", async () => {
     await setUp({ moreModels: true });
     const results = () => agentRequests(model).flatMap((request) => (request.messages.at(-1)?.role === "tool" ? [request.messages.at(-1)!.content] : []));

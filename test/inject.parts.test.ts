@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { botPaths } from "../src/bot/definition.ts";
-import { INJECT_EVENT_MAX, INJECT_MAX_BYTES, type InjectEnvironment, type InjectSetting, injectText } from "../src/bot/inject.ts";
+import { INJECT_EVENT_MAX, INJECT_MAX_BYTES, type InjectEnvironment, type InjectSetting, injectArgument, injectText } from "../src/bot/inject.ts";
 import { folderSection, type PromptFacts } from "../src/bot/prompt.ts";
 import { KnownSecrets } from "../src/core/secrets.ts";
 
@@ -139,6 +139,36 @@ describe("inject", () => {
     expect(await running).toBeUndefined();
     await new Promise((resolve) => setTimeout(resolve, 600));
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it("stops what the command left in its group when it ends", async () => {
+    const folder = temporary();
+    const marker = join(folder, "helper-alive");
+    const helper = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "alive"), 600);`;
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      `spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { stdio: "ignore" }).unref();`,
+      'process.stdout.write("done");',
+    ].join("\n");
+    expect(await injectText(setting({ command: [process.execPath, "-e", script] }), { text: "hello" }, environment())).toBe("done");
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("says why a command failed: one that cannot start, its own exit code 124, and a signal", async () => {
+    const wake = (command: [string, ...string[]]) => injectText(setting({ command, onError: "wake" }), { text: "hello" }, environment());
+    expect(await wake([join(temporary(), "no-such-program")])).toMatch(/^\[inject\] the command failed: it could not start: .*ENOENT/);
+    expect(await wake([process.execPath, "-e", "process.exit(124)"])).toBe("[inject] the command failed: exit code 124");
+    if (process.platform !== "win32") {
+      expect(await wake([process.execPath, "-e", "process.kill(process.pid, 'SIGTERM')"])).toBe("[inject] the command failed: signal SIGTERM");
+    }
+  });
+
+  it("runs the command for a text with a NUL, and cuts it without half of a character", async () => {
+    expect(await injectText(setting(), { text: "a\u0000b" }, environment())).toBe("ab");
+    const argument = injectArgument(`${"a".repeat(INJECT_EVENT_MAX - 1)}😀`);
+    expect(argument).toBe("a".repeat(INJECT_EVENT_MAX - 1));
+    expect(injectArgument(undefined)).toBe("");
   });
 
   it("reads a character split between two writes", async () => {

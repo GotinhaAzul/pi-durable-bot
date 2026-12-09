@@ -35,16 +35,19 @@ const SUPERVISOR_GRACE_MS = 2_000;
 const MAX_TIMER_MS = 2_147_483_647;
 
 /**
- * A program around the command. It stops the command and what it started at the timeout, and also when Pots dies: its
- * stdin ends with the gateway, and it stops the command rather than leaving it to run on.
+ * A program around the command. It stops the command and what it started at the timeout, when the command ends (a
+ * helper it left in its group stops with it), and also when Pots dies: its stdin ends with the gateway, and it stops the
+ * command rather than leaving it to run on. It says how the command ended on fd 3, as one JSON line, so a command's own
+ * exit code (such as 124) or words on stderr cannot pass for a timeout or a failure to start.
  */
 const SUPERVISOR = [
   'const { spawn, spawnSync } = require("node:child_process");',
+  'const { writeSync } = require("node:fs");',
   "const [timeoutMs, program, ...args] = process.argv.slice(1);",
   "let child;",
   "let timer;",
   "let done = false;",
-  "const stop = (code, kill) => {",
+  "const stop = (status, kill) => {",
   "  if (done) return;",
   "  done = true;",
   "  if (timer) clearTimeout(timer);",
@@ -55,25 +58,36 @@ const SUPERVISOR = [
   '      try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }',
   "    }",
   "  }",
-  "  process.exit(code);",
+  '  try { writeSync(3, JSON.stringify(status) + "\\n"); } catch {}',
+  "  process.exit(status.code === 0 ? 0 : 1);",
   "};",
   // A terminal's Ctrl+C reaches the whole group, the supervisor too: it stops the command, which is in one of its own.
-  'process.on("SIGTERM", () => stop(1, true));',
-  'process.on("SIGINT", () => stop(1, true));',
-  'process.on("SIGHUP", () => stop(1, true));',
-  'process.stdin.on("end", () => stop(1, true));',
-  'process.stdin.on("close", () => stop(1, true));',
+  'process.on("SIGTERM", () => stop({ stopped: true }, true));',
+  'process.on("SIGINT", () => stop({ stopped: true }, true));',
+  'process.on("SIGHUP", () => stop({ stopped: true }, true));',
+  'process.stdin.on("end", () => stop({ stopped: true }, true));',
+  'process.stdin.on("close", () => stop({ stopped: true }, true));',
   "process.stdin.resume();",
-  "child = spawn(program, args, {",
-  '  stdio: ["ignore", "inherit", "inherit"],',
-  '  detached: process.platform !== "win32",',
-  "  windowsHide: true,",
-  "});",
-  'timer = setTimeout(() => stop(124, true), Number(timeoutMs));',
-  'child.on("error", () => stop(1, false));',
-  'child.on("exit", (code) => stop(code === null ? 1 : code, false));',
+  "try {",
+  "  child = spawn(program, args, {",
+  '    stdio: ["ignore", "inherit", "inherit"],',
+  '    detached: process.platform !== "win32",',
+  "    windowsHide: true,",
+  "  });",
+  "} catch (error) {",
+  "  stop({ error: String(error && error.message || error) }, false);",
+  "}",
+  "if (child) {",
+  "  timer = setTimeout(() => stop({ timeout: true }, true), Number(timeoutMs));",
+  '  child.on("error", (error) => stop({ error: String(error && error.message || error) }, false));',
+  // The command ended: what it left in its group ends too, as nothing else would ever stop it.
+  '  child.on("exit", (code, signal) => stop(code === null ? { signal: signal || "?" } : { code }, true));',
+  "}",
   "",
 ].join("\n");
+
+/** How the supervisor says the command ended, on fd 3. */
+type Status = { code: number } | { signal: string } | { timeout: true } | { error: string } | { stopped: true };
 
 /** What the command has: the bot's command environment, its workspace, and Pots' masking. */
 export interface InjectEnvironment {
@@ -185,6 +199,29 @@ function stopSupervisor(child: ChildProcess): void {
 /** What running the command gave: its output, or why it gave none. stopped: the bot stopped it, not a failure to report. */
 type Ran = { readonly output: string } | { readonly error: string; readonly stopped?: true };
 
+/** The supervisor's last line on fd 3, or undefined when it said none. */
+function parseStatus(said: string): Status | undefined {
+  const line = said.trim().split("\n").at(-1);
+  if (!line) return undefined;
+  try {
+    const status = JSON.parse(line) as Status;
+    return typeof status === "object" && status !== null ? status : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The event's text as the command's argument: at most INJECT_EVENT_MAX UTF-16 units, without half of a character at the
+ * cut, and without NUL, which no argv can hold: a message with one still runs the command.
+ */
+export function injectArgument(text: string | undefined): string {
+  let argument = (text ?? "").replaceAll("\0", "").slice(0, INJECT_EVENT_MAX);
+  const last = argument.charCodeAt(argument.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) argument = argument.slice(0, -1);
+  return argument;
+}
+
 /** Run the command without a shell, and stop it and what it started at its timeout. */
 function run(command: readonly string[], argument: string, timeoutMs: number, environment: InjectEnvironment): Promise<Ran> {
   return new Promise((resolve) => {
@@ -220,7 +257,7 @@ function run(command: readonly string[], argument: string, timeoutMs: number, en
         env: environment.env,
         cwd: environment.cwd,
         shell: false,
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe", "pipe"],
         windowsHide: true,
       });
     } catch (error) {
@@ -238,14 +275,22 @@ function run(command: readonly string[], argument: string, timeoutMs: number, en
     environment.signal?.addEventListener("abort", abort, { once: true });
     const out = new Capture(environment.stream(), INJECT_MAX_BYTES);
     const err = new Capture(environment.stream(), STDERR_MAX);
+    let said = "";
     const ended = (code: number | null, signal: NodeJS.Signals | null, flush: boolean) => {
       if (settled) return;
       const output = out.end(flush);
       const stderr = err.end(flush).trim();
-      if (code === 0) return finish({ output });
-      if (code === 124) return finish({ error: `it did not end within ${timeoutMs} ms` });
-      const why = code === null ? `signal ${signal ?? "?"}` : `exit code ${code}`;
-      finish({ error: `${why}${stderr ? `: ${stderr}` : ""}` });
+      const status = parseStatus(said);
+      const words = (why: string) => `${why}${stderr ? `: ${stderr}` : ""}`;
+      if (status === undefined) {
+        // The supervisor said nothing: it died, or was killed, before the command ended.
+        return finish({ error: words(code === null ? `the supervisor ended by signal ${signal ?? "?"}` : `the supervisor ended with exit code ${code}`) });
+      }
+      if ("code" in status) return status.code === 0 ? finish({ output }) : finish({ error: words(`exit code ${status.code}`) });
+      if ("timeout" in status) return finish({ error: `it did not end within ${timeoutMs} ms` });
+      if ("signal" in status) return finish({ error: words(`signal ${status.signal}`) });
+      if ("error" in status) return finish({ error: `it could not start: ${status.error}` });
+      finish({ error: "it was stopped" });
     };
     // The supervisor enforces the timeout; this is only a backstop for a supervisor that does not.
     timer = setTimeout(() => {
@@ -255,12 +300,18 @@ function run(command: readonly string[], argument: string, timeoutMs: number, en
     timer.unref?.();
     child.stdout!.on("data", (chunk: Buffer) => out.write(chunk));
     child.stderr!.on("data", (chunk: Buffer) => err.write(chunk));
+    const statusPipe = child.stdio[3] as NodeJS.ReadableStream | null | undefined;
+    statusPipe?.on("data", (chunk: Buffer) => {
+      if (said.length < 4_096) said += chunk.toString("utf8");
+    });
+    statusPipe?.on("error", () => {});
     child.on("exit", (code, signal) => {
       // A helper that inherited the pipes can hold them after the command ended: give the last output a moment, then
       // let go of them, so a command that leaves something running cannot hold the wake.
       grace = setTimeout(() => {
         child?.stdout?.destroy();
         child?.stderr?.destroy();
+        (child?.stdio[3] as { destroy?: () => void } | null | undefined)?.destroy?.();
         ended(code, signal, false);
       }, CLOSE_GRACE_MS);
       grace.unref?.();
@@ -284,7 +335,7 @@ export async function injectText(
     const person = event?.person?.address;
     if (person === undefined || !setting.onlyFrom.includes(person)) return undefined;
   }
-  const argument = (event?.text ?? "").slice(0, INJECT_EVENT_MAX);
+  const argument = injectArgument(event?.text);
   const ran = await run(setting.command, argument, setting.timeoutMs, environment);
   if ("error" in ran) {
     // The bot stopping is not a failure of the command.

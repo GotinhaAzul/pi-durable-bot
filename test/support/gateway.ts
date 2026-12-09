@@ -296,6 +296,11 @@ export class TestGateway {
     writeFileSync(join(this.botDir, "crash-after-model-back"), "");
   }
 
+  /** Make the gateway die right after the next wake's row is kept in bot_wakes, before the agent gets the wake. */
+  crashBeforeNextSubmit(): void {
+    writeFileSync(join(this.botDir, "crash-before-submit"), "");
+  }
+
   /** Make the gateway die right after the next stop marks a child stopped, before the child's work ends. */
   crashAfterNextChildStop(): void {
     writeFileSync(join(this.botDir, "crash-after-child-stop"), "");

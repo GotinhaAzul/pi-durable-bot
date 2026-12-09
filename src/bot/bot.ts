@@ -277,6 +277,8 @@ export class Bot implements WakeTarget {
   readonly #commandEnv: Record<string, string>;
   /** Pots' known secrets: what inject puts in a wake is masked as a command's output is. */
   readonly #secrets: KnownSecrets;
+  /** Crash tests: right after a wake's row is kept, before the agent gets the wake. */
+  #beforeSubmit?: (id: string) => void;
   /** Stops the inject command that runs when the bot stops. */
   readonly #stopInjections = new AbortController();
 
@@ -665,6 +667,9 @@ export class Bot implements WakeTarget {
     agent.crashTests.beforeMemoryPass = () => crashTest(paths.crashBeforeMemoryPass, "crash test: dying before the memory pass", "bot")(id);
     // Right after the note about the model's failures is kept, before the answer that came with it. The next start must
     // ask the model again with that note, and keep no second one.
+    // Right after a wake's row is written, before the agent gets it. The next start must give that wake, and not take
+    // the row for a wake the agent got.
+    bot.#beforeSubmit = crashTest(paths.crashBeforeSubmit, "crash test: dying before the agent gets a wake", "wakeId");
     agent.crashTests.afterModelBack = () => crashTest(paths.crashAfterModelBack, "crash test: dying after the note that the model answers again", "bot")(id);
     for (const row of await sql.all<{ submission: string; place: string; where: string | null }>(
       "SELECT submission, place, at_address AS \"where\" FROM bot_wakes WHERE submission IS NOT NULL AND place IS NOT NULL ORDER BY at DESC LIMIT 1000",
@@ -1023,6 +1028,7 @@ export class Bot implements WakeTarget {
         throw error;
       }
     }
+    this.#beforeSubmit?.(id);
     let submitted;
     try {
       submitted = await this.#agent.submit({ id, text, steer, data: { reason, ...(place ? { place } : {}) }, caller });
@@ -1603,7 +1609,8 @@ async function untold(sql: Database, told: Set<string>, children: readonly Stopp
   for (const each of children) {
     const key = toldKey(each);
     if (told.has(key)) continue;
-    if (await sql.get("SELECT 1 AS x FROM bot_wakes WHERE reason = 'model' AND instr(id, ?) > 0", `|${key}|`)) {
+    // Only a wake the agent took: a row without its submission may be one the process died before handing over.
+    if (await sql.get("SELECT 1 AS x FROM bot_wakes WHERE reason = 'model' AND submission IS NOT NULL AND instr(id, ?) > 0", `|${key}|`)) {
       told.add(key);
       continue;
     }

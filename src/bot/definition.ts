@@ -114,6 +114,7 @@ export function botPaths(dir: string) {
     holdChildStart: join(dir, "hold-child-start"),
     crashBeforeMemoryPass: join(dir, "crash-before-memory-pass"),
     crashAfterModelBack: join(dir, "crash-after-model-back"),
+    crashBeforeSubmit: join(dir, "crash-before-submit"),
     /** A note from pots init: the bot is woken with it at its first start, then the file is removed. */
     firstWake: join(dir, "first-wake.md"),
   };
