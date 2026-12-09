@@ -7,6 +7,7 @@ import type { JudgeSetting } from "../agent/judge.ts";
 import { Effect, Schema } from "effect";
 import type { ChannelConfig } from "../core/channel.ts";
 import { OUTAGE_LINES, type OutageKey, RETIRED_OUTAGE_LINES } from "../core/outage.ts";
+import type { InjectSetting } from "./inject.ts";
 
 /** bot.json: who the bot is and where it is. The agent may edit it; changes apply while running. */
 export interface BotDefinition {
@@ -33,6 +34,11 @@ export interface BotDefinition {
    * language of the bot's people. A key it does not set keeps the English default.
    */
   outage?: Partial<Record<OutageKey, string>>;
+  /**
+   * A command whose output starts each wake message from a place, run with the text of the wake's last event. Unset: the
+   * wake is as it was.
+   */
+  inject?: InjectSetting;
   settings: BotSettings;
 }
 
@@ -158,6 +164,14 @@ const Definition = Schema.Struct({
     }),
   ),
   outage: Schema.optionalKey(Schema.Record(Schema.String, Schema.String.check(Schema.isNonEmpty()))),
+  inject: Schema.optionalKey(
+    Schema.Struct({
+      command: Schema.NonEmptyArray(Schema.String.check(Schema.isNonEmpty())),
+      timeoutMs: Schema.Finite.check(Schema.isGreaterThan(0)).pipe(Schema.withDecodingDefaultKey(Effect.succeed(3_000))),
+      onError: Schema.Literals(["wake", "log", "none"] as const).pipe(Schema.withDecodingDefaultKey(Effect.succeed("log" as const))),
+      onlyFrom: Schema.Array(Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    }),
+  ),
   settings: Schema.Struct({
     debounceMs: Schema.Finite.pipe(Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_SETTINGS.debounceMs))),
     debounceMaxMs: Schema.Finite.pipe(Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_SETTINGS.debounceMaxMs))),
@@ -198,6 +212,13 @@ function problem(raw: unknown, issue: { message: string; path?: readonly (Proper
       return `"thinking" must be off, minimal, low, medium, high, xhigh or max`;
     case "outage":
       return `"outage" must be an object of texts, each one a line Pots posts for you while your model cannot answer: ${Object.keys(OUTAGE_LINES).join(", ")}`;
+    case "inject":
+      if (path.length === 1) return `"inject" must be an object such as {"command": ["node", "/path/to/recall.mjs"], "timeoutMs": 3000, "onError": "log", "onlyFrom": ["telegram:@123456789"]}`;
+      if (path[1] === "command") return `"inject" needs "command": the program and its arguments as a list, run without a shell, such as ["node", "/path/to/recall.mjs"]`;
+      if (path[1] === "timeoutMs") return `"inject": "timeoutMs" must be a number of milliseconds greater than 0`;
+      if (path[1] === "onError") return `"inject": "onError" must be "wake", "log" or "none"`;
+      if (path[1] === "onlyFrom") return `"inject": "onlyFrom" must be a list of addresses, such as ["telegram:@123456789"]`;
+      return `"inject": ${issue.message}`;
     case "channels":
       if (path.length === 1) return `"channels" must be a list`;
       if (path[2] === "type") return `channel ${String(channel?.id)} needs a "type"`;
@@ -250,6 +271,14 @@ export function readDefinition(file: string): { definition: BotDefinition; text:
       );
     }
   }
+  for (const address of decoded.inject?.onlyFrom ?? []) {
+    const known = decoded.channels.some((channel) => address.startsWith(`${channel.id}:`) && address.length > channel.id.length + 1);
+    if (!known) {
+      throw new Error(
+        `${file}: "inject" "onlyFrom": ${JSON.stringify(address)} is not an address of this bot's channels; use the address the log gives, such as "telegram:@123456789"`,
+      );
+    }
+  }
   const notices = [
     retiredNotice(raw),
     retiredLines.length === 0
@@ -269,6 +298,16 @@ export function readDefinition(file: string): { definition: BotDefinition; text:
       ...(decoded.screen === undefined ? {} : { screen: { ...decoded.screen } }),
       ...(decoded.vnc === undefined ? {} : { vnc: { port: decoded.vnc.port, ...(decoded.vnc.passwordFile === undefined ? {} : { passwordFile: decoded.vnc.passwordFile }) } }),
       ...(outage === undefined ? {} : { outage: outage as Partial<Record<OutageKey, string>> }),
+      ...(decoded.inject === undefined
+        ? {}
+        : {
+            inject: {
+              command: decoded.inject.command,
+              timeoutMs: decoded.inject.timeoutMs,
+              onError: decoded.inject.onError,
+              onlyFrom: [...decoded.inject.onlyFrom],
+            },
+          }),
       settings: { ...decoded.settings, compaction: { ...decoded.settings.compaction } },
     },
   };

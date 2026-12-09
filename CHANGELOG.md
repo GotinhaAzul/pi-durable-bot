@@ -2,6 +2,14 @@
 
 What changed in each version of pi-durable-bot (Pots). To upgrade, run `npm install -g pi-durable-bot@latest`, then `pots service restart`.
 
+## Unreleased
+
+### Added
+- **A command can put what it knows at the start of each wake (`inject`).** `bot.json` has an optional `inject`: `{"command": ["node", "/path/to/recall.mjs"], "timeoutMs": 3000, "onError": "log", "onlyFrom": ["telegram:@123456789"]}`. When a place wakes the bot, Pots runs the command with the text of the wake's last event (cut at 4,000 characters) as its only argument, without a shell, and puts its output before the events in the wake message; a timed wake, which has no event, does not run it. It runs in the same environment as the bot's own commands, without the screen's variables, with a timeout (3 seconds by default) and at most 8 KB of output; a known secret in the output or in a failure is masked as in a command's output. Empty output, a failure or a timeout adds nothing, as today; `onError` says whether a failure is also written to the gateway's output (`log`, the default) or to the wake (`wake`), or nowhere (`none`). `onlyFrom` runs it only for events from the people listed; an address that is not one of the bot's channels is refused in `bot.json.error`. The injected text is stored with the wake in `bot_wakes.text`, so one can see what the bot answered from, and a bot without the key behaves exactly as before. It runs in the gateway before the bot, so it does not depend on the model looking something up, and it does not change the system prompt, so the provider's prompt cache keeps its prefix.
+
+### Changed
+- **The bot's prompt names `inject`.** Its description of `bot.json` now says what the key does, so a bot that edits its own definition knows. At the upgrade, the prompt's cache is written once more. No change to `bot.sqlite`'s schema, and no new dependency.
+
 ## 0.9.2 (2026-12-09)
 
 Install Pots with one command on macOS, Linux or Windows. `pots init` asks only for your AI and your bot's name, then the bot helps you connect its screen and your chat app. A bot that paused because its model stopped answering now picks up on its own when the model comes back.

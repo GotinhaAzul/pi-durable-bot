@@ -44,6 +44,7 @@ import { vncPasswordPath } from "../pages/desktop.ts";
 import { decodeVncPasswordFile } from "../pages/rfb.ts";
 import { ControlServer } from "./control.ts";
 import { type BotDefinition, type BotPaths, botPaths } from "./definition.ts";
+import { injectText } from "./inject.ts";
 import { describeMachine } from "./machine.ts";
 import { countMemoryChange, listMemoryFiles, loadIndex, memoryProgress, recordMemoryChange, settleMemory } from "./memory.ts";
 import { notedModels } from "./model-notes.ts";
@@ -267,6 +268,10 @@ export class Bot implements WakeTarget {
   #typingRun: readonly string[];
   /** Per place, when the bot last began to post there (Unix ms, this computer's). */
   readonly #postedAt = new Map<Address, number>();
+  /** The environment of the bot's own commands: the one inject runs in, without the screen's variables. */
+  readonly #commandEnv: Record<string, string>;
+  /** Pots' known secrets: what inject puts in a wake is masked as a command's output is. */
+  readonly #secrets: KnownSecrets;
 
   private constructor(init: {
     id: string;
@@ -283,6 +288,8 @@ export class Bot implements WakeTarget {
     notes: MemoryNote[];
     scopes: CommandScopes | undefined;
     left: string | undefined;
+    commandEnv: Record<string, string>;
+    secrets: KnownSecrets;
   }) {
     this.id = init.id;
     this.paths = init.paths;
@@ -302,6 +309,8 @@ export class Bot implements WakeTarget {
     this.#notes = init.notes;
     this.#scopes = init.scopes;
     this.#left = init.left;
+    this.#commandEnv = init.commandEnv;
+    this.#secrets = init.secrets;
     this.#judge = init.judge;
     this.#control = new ControlServer(init.paths.socket, this.#routes());
     this.#working = new Working({
@@ -606,7 +615,7 @@ export class Bot implements WakeTarget {
     });
     opened(agent);
 
-    bot = new Bot({ id, paths, definition, env, print, sql, gateway, timers, agent, pages, judge, notes, scopes, left });
+    bot = new Bot({ id, paths, definition, env, print, sql, gateway, timers, agent, pages, judge, notes, scopes, left, commandEnv: shellEnv, secrets });
     // Crash tests: with one of these files in the bot folder, the process dies at that point, once.
     const crashTest = (file: string, message: string, key: string) => (id: string) => {
       if (!CRASH_TESTS || !existsSync(file)) return;
@@ -869,7 +878,10 @@ export class Bot implements WakeTarget {
   async deliver(wake: PlaceWake, caller?: TelemetrySpan): Promise<Delivered> {
     const me = this.#gateway.channels.find((channel) => channel.owns(wake.place.address))?.me;
     const children = await this.#agent.childrenNow(this.#workingChildren(wake.place.address));
-    const text = renderPlaceWake(wake, await this.#agent.contextStatus(), me, children);
+    const rendered = renderPlaceWake(wake, await this.#agent.contextStatus(), me, children);
+    // bot.json's inject: what its command knows starts the wake, before the events. Without it, the text is as it was.
+    const injected = await this.#inject(wake);
+    const text = injected === undefined ? rendered : `${injected}\n\n${rendered}`;
     const event = waitedOn(wake);
     const about = event ?? wake.events.at(-1);
     const at = about?.thread ?? about?.message;
@@ -889,6 +901,19 @@ export class Bot implements WakeTarget {
       if (waiting) this.#tellStuck();
     }
     return delivered;
+  }
+
+  /**
+   * bot.json's inject: a command's output at the start of this wake, run with the text of the wake's last event. It fails
+   * open: empty output, a failure and a timeout add nothing, unless inject.onError says to report the failure.
+   */
+  #inject(wake: PlaceWake): Promise<string | undefined> {
+    return injectText(this.#definition.inject, wake.events.at(-1), {
+      env: this.#commandEnv,
+      cwd: this.paths.workspace,
+      mask: (text) => this.#secrets.mask(text),
+      print: this.#print,
+    });
   }
 
   responsibilities(): Promise<string> {
