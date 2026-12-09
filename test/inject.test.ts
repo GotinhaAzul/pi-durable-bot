@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { agentRequests, type FakeModel, startFakeModel } from "./support/fake-model.ts";
+import { agentRequests, type FakeModel, startFakeModel, wakes } from "./support/fake-model.ts";
 import { ME, TestGateway, waitFor } from "./support/gateway.ts";
 
 // bot.json's inject, from outside: a real gateway runs the command as a wake goes out, puts its output at the start of
@@ -138,6 +138,71 @@ describe("bot.json inject", { timeout: 90_000 }, () => {
     expect(count()).toBe("1");
     expect(lastWake()).toMatch(/^RUN:1\n\n\[wake\] someone mentioned you/);
     expect(agentRequests(model).some((request) => request.messages.some((message) => message.content.startsWith("RUN:1\n\n[wake]")))).toBe(true);
+    expect(wakes(model).at(-1)).toBe(lastWake());
+  });
+
+  it("keeps one run and the first text across a restart, with an old attempt and a changed definition", async () => {
+    model = await startFakeModel();
+    gateway = new TestGateway({ model });
+    const { script, counter, count } = countingScript(gateway.botDir);
+    await gateway.start();
+    await apply((definition) => ({ ...definition, inject: { command: [process.execPath, script, counter] } }));
+
+    const db = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: 5_000 });
+    db.exec("CREATE TRIGGER fail_wake BEFORE INSERT ON bot_wakes BEGIN SELECT RAISE(ABORT, 'test'); END");
+    db.close();
+
+    gateway.say("general", "alice", `@${ME} keep this`);
+    await waitFor(() => gateway.output.some((line) => line.message === "the bot did not take a wake"), { what: "the failed hand-over" });
+    await waitFor(() => existsSync(counter), { what: "the command's run" });
+    await waitFor(() => wakes(model).length > 0, { what: "the model's wake" });
+    const first = wakes(model).at(-1)!;
+    expect(first).toMatch(/^RUN:1\n\n\[wake\]/);
+
+    await gateway.kill();
+    // The attempt is older than the cleanup an earlier version had, and the command changed: the wake still uses what
+    // it got the first time.
+    const old = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: 5_000 });
+    old.exec("UPDATE bot_wake_inject SET at = 1; DROP TRIGGER fail_wake;");
+    old.close();
+    writeFileSync(definitionFile(), JSON.stringify({ ...readDefinition(), inject: { command: [process.execPath, "-e", "process.stdout.write('OTHER')"] } }));
+
+    await gateway.start();
+    await waitFor(() => gateway.query("SELECT 1 AS x FROM bot_wakes").length === 1, { what: "the wake stored after the restart" });
+    await waitFor(() => gateway.sent().length === 1, { what: "the reply after the restart" });
+    expect(count()).toBe("1");
+    expect(lastWake()).toBe(first);
+    expect(wakes(model).at(-1)).toBe(first);
+  });
+
+  it("adds nothing when Pots dies while the command runs, and does not run it again", async () => {
+    model = await startFakeModel();
+    gateway = new TestGateway({ model });
+    const script = join(gateway.botDir, "slow.mjs");
+    const counter = join(gateway.botDir, "slow-runs.txt");
+    writeFileSync(
+      script,
+      [
+        'import { appendFileSync } from "node:fs";',
+        `appendFileSync(${JSON.stringify(counter)}, "run\\n");`,
+        "setTimeout(() => process.stdout.write('LATE'), 2_000);",
+        "",
+      ].join("\n"),
+    );
+    await gateway.start();
+    await apply((definition) => ({ ...definition, inject: { command: [process.execPath, script], timeoutMs: 3_000 } }));
+
+    gateway.say("general", "alice", `@${ME} slow`);
+    await waitFor(() => existsSync(counter), { what: "the command started" });
+    await gateway.kill();
+    await gateway.start();
+
+    await waitFor(() => gateway.query("SELECT 1 AS x FROM bot_wakes").length === 1, { what: "the wake after the restart" });
+    await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
+    expect(readFileSync(counter, "utf8")).toBe("run\n");
+    expect(lastWake()).toMatch(/^\[wake\]/);
+    expect(lastWake()).not.toContain("LATE");
+    expect(wakes(model).at(-1)).toBe(lastWake());
   });
 
   it("runs only for the people in onlyFrom, on the last event of a group, and explains a wrong shape or value", async () => {

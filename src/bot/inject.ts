@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { MaskedStream } from "../core/secrets.ts";
 import type { WakeEvent } from "../core/wake.ts";
@@ -29,6 +29,44 @@ export const INJECT_EVENT_MAX = 4_000;
 const STDERR_MAX = 1_024;
 /** After the command exits, how long its pipes may still give output before they are closed: a helper it left may hold one. */
 const CLOSE_GRACE_MS = 100;
+/** Past the timeout, how long before Pots stops the supervisor itself: it starts after a moment and stops the command. */
+const SUPERVISOR_GRACE_MS = 2_000;
+
+/**
+ * A program around the command. It stops the command and what it started at the timeout, and also when Pots dies: its
+ * stdin ends with the gateway, and it stops the command rather than leaving it to run on.
+ */
+const SUPERVISOR = [
+  'const { spawn, spawnSync } = require("node:child_process");',
+  "const [timeoutMs, program, ...args] = process.argv.slice(1);",
+  "const child = spawn(program, args, {",
+  '  stdio: ["ignore", "inherit", "inherit"],',
+  '  detached: process.platform !== "win32",',
+  "  windowsHide: true,",
+  "});",
+  "let done = false;",
+  "const stop = (code) => {",
+  "  if (done) return;",
+  "  done = true;",
+  "  clearTimeout(timer);",
+  "  if (child.pid !== undefined) {",
+  '    if (process.platform === "win32") {',
+  '      try { spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }); } catch {}',
+  "    } else {",
+  '      try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }',
+  "    }",
+  "  }",
+  "  process.exit(code);",
+  "};",
+  'const timer = setTimeout(() => stop(124), Number(timeoutMs));',
+  'process.stdin.on("end", () => stop(1));',
+  'process.stdin.on("close", () => stop(1));',
+  "process.stdin.resume();",
+  'process.on("SIGTERM", () => stop(1));',
+  'child.on("error", () => stop(1));',
+  'child.on("exit", (code) => stop(code === null ? 1 : code));',
+  "",
+].join("\n");
 
 /** What the command has: the bot's command environment, its workspace, and Pots' masking. */
 export interface InjectEnvironment {
@@ -39,8 +77,23 @@ export interface InjectEnvironment {
   readonly mask: (text: string) => string;
   /** A stream that masks a known secret also when it is split between two pieces of output or cut at the limit. */
   readonly stream: () => MaskedStream;
+  /** Aborted when the bot stops: the command and what it started stop too. */
+  readonly signal?: AbortSignal;
   readonly print: (message: string, data?: Record<string, unknown>) => void;
 }
+
+/** The supervisors that run now. Their stdin ends with this process, and they stop their commands. */
+const running = new Set<ChildProcess>();
+process.on("exit", () => {
+  for (const child of running) {
+    try {
+      if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+      else child.kill("SIGTERM");
+    } catch {
+      // Already gone.
+    }
+  }
+});
 
 /** One output stream of the command: decoded as UTF-8, masked as secrets' streams are, cut to a byte limit. */
 class Capture {
@@ -61,9 +114,12 @@ class Capture {
     this.#append(this.#mask.write(this.#decoder.write(chunk)));
   }
 
-  /** What was kept. A secret's start that waits for its rest is never added. */
-  end(): string {
-    if (!this.#full) this.#append(this.#mask.write(this.#decoder.end()) + this.#mask.flush());
+  /**
+   * What was kept. flush: the stream really ended, so a held start that was not a secret is added; after a forced
+   * close it is not, because it may be the start of a secret a helper would have finished.
+   */
+  end(flush: boolean): string {
+    if (!this.#full && flush) this.#append(this.#mask.write(this.#decoder.end()) + this.#mask.flush());
     return this.#text;
   }
 
@@ -94,28 +150,29 @@ function cutToBytes(text: string, max: number): string {
   return text.slice(0, end);
 }
 
-/** Stop the command and what it started, and let go of its pipes. */
-function killTree(child: ChildProcess): void {
+/** Stop a supervisor: on POSIX it stops its command's group; on Windows the process tree. */
+function stopSupervisor(child: ChildProcess): void {
   const pid = child.pid;
-  if (pid !== undefined) {
-    if (process.platform === "win32") {
-      try {
-        const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-        killer.unref();
-      } catch {
-        child.kill("SIGKILL");
-      }
-    } else {
-      // Detached: the command is the head of a process group, so its helpers stop too.
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
+  if (pid === undefined) return;
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      killer.on("error", () => child.kill());
+      killer.unref();
+    } catch {
+      child.kill();
     }
+  } else {
+    child.kill("SIGTERM");
+    const force = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }, 500);
+    force.unref?.();
   }
-  child.stdout?.destroy();
-  child.stderr?.destroy();
 }
 
 /** What running the command gave: its output, or why it gave none. */
@@ -127,42 +184,60 @@ function run(command: readonly string[], argument: string, timeoutMs: number, en
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
     let grace: NodeJS.Timeout | undefined;
+    const stop = () => environment.signal?.removeEventListener("abort", abort);
     const finish = (result: Ran) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       if (grace) clearTimeout(grace);
+      stop();
+      if (child) {
+        running.delete(child);
+        child.stdin?.destroy();
+      }
       resolve(result);
     };
-    let child: ChildProcess;
+    let child: ChildProcess | undefined;
+    const abort = () => {
+      if (child) {
+        stopSupervisor(child);
+        finish({ error: "it was stopped" });
+      }
+    };
     try {
-      child = spawn(command[0]!, [...command.slice(1), argument], {
+      child = spawn(process.execPath, ["-e", SUPERVISOR, String(timeoutMs), command[0]!, ...command.slice(1), argument], {
         env: environment.env,
         cwd: environment.cwd,
         shell: false,
-        // A process group of its own, so a timeout stops the helpers the command started too.
-        detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
     } catch (error) {
       finish({ error: error instanceof Error ? error.message : String(error) });
       return;
     }
+    running.add(child);
+    if (environment.signal?.aborted) {
+      abort();
+      return;
+    }
+    environment.signal?.addEventListener("abort", abort, { once: true });
     const out = new Capture(environment.stream(), INJECT_MAX_BYTES);
     const err = new Capture(environment.stream(), STDERR_MAX);
-    const ended = (code: number | null, signal: NodeJS.Signals | null) => {
+    const ended = (code: number | null, signal: NodeJS.Signals | null, flush: boolean) => {
       if (settled) return;
-      const output = out.end();
-      const stderr = err.end().trim();
+      const output = out.end(flush);
+      const stderr = err.end(flush).trim();
       if (code === 0) return finish({ output });
+      if (code === 124) return finish({ error: `it did not end within ${timeoutMs} ms` });
       const why = code === null ? `signal ${signal ?? "?"}` : `exit code ${code}`;
       finish({ error: `${why}${stderr ? `: ${stderr}` : ""}` });
     };
+    // The supervisor enforces the timeout; this is only a backstop for a supervisor that does not.
     timer = setTimeout(() => {
-      killTree(child);
+      stopSupervisor(child!);
       finish({ error: `it did not end within ${timeoutMs} ms` });
-    }, timeoutMs);
+    }, timeoutMs + SUPERVISOR_GRACE_MS);
     timer.unref?.();
     child.stdout!.on("data", (chunk: Buffer) => out.write(chunk));
     child.stderr!.on("data", (chunk: Buffer) => err.write(chunk));
@@ -171,13 +246,13 @@ function run(command: readonly string[], argument: string, timeoutMs: number, en
       // A helper that inherited the pipes can hold them after the command ended: give the last output a moment, then
       // let go of them, so a command that leaves something running cannot hold the wake.
       grace = setTimeout(() => {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        ended(code, signal);
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+        ended(code, signal, false);
       }, CLOSE_GRACE_MS);
       grace.unref?.();
     });
-    child.on("close", (code, signal) => ended(code, signal));
+    child.on("close", (code, signal) => ended(code, signal, true));
   });
 }
 

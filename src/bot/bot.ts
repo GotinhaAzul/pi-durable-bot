@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS bot_state (
 );
 CREATE TABLE IF NOT EXISTS bot_wake_inject (
   wake TEXT PRIMARY KEY,
+  inject TEXT,
   text TEXT,
   at INTEGER NOT NULL
 );
@@ -109,8 +110,6 @@ CREATE TABLE IF NOT EXISTS bot_working (
 /** Columns added to tables of an earlier version. */
 /** The crash and hold files of a bot folder work only in the tests, whose gateways have this set. */
 const CRASH_TESTS = process.env.POTS_TEST_CRASH_FILES === "1";
-/** How long the text an inject command gave a wake is kept: a wake is delivered or given up long before. */
-const INJECT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 
 const ADDED_COLUMNS = [
   ["bot_wakes", "at_address", "TEXT"],
@@ -279,6 +278,8 @@ export class Bot implements WakeTarget {
   readonly #commandEnv: Record<string, string>;
   /** Pots' known secrets: what inject puts in a wake is masked as a command's output is. */
   readonly #secrets: KnownSecrets;
+  /** Stops the inject command that runs when the bot stops. */
+  readonly #stopInjections = new AbortController();
 
   private constructor(init: {
     id: string;
@@ -388,8 +389,6 @@ export class Bot implements WakeTarget {
   ): Promise<Bot> {
     await sql.exec(WAKES_SCHEMA);
     await addMissingColumns(sql, ADDED_COLUMNS);
-    // What inject gave wakes long delivered: their text is in bot_wakes, and the row only serves a delivery again.
-    await sql.run("DELETE FROM bot_wake_inject WHERE at < ?", Date.now() - INJECT_KEEP_MS);
     // The version whose prompt the conversation shows.
     const shownVersion = (await sql.all<{ value: string }>("SELECT value FROM bot_state WHERE key = 'prompt_version'"))[0]?.value;
 
@@ -735,6 +734,8 @@ export class Bot implements WakeTarget {
    * commands that were still running then.
    */
   async stop(): Promise<void> {
+    // An inject command that still runs stops with the bot, and what it started.
+    this.#stopInjections.abort();
     this.#env.pages.unregister(this.id);
     for (const unlisten of this.#unlisten.splice(0)) unlisten();
     clearTimeout(this.#carryOnLater);
@@ -889,16 +890,17 @@ export class Bot implements WakeTarget {
     const me = this.#gateway.channels.find((channel) => channel.owns(wake.place.address))?.me;
     const children = await this.#agent.childrenNow(this.#workingChildren(wake.place.address));
     const rendered = renderPlaceWake(wake, await this.#agent.contextStatus(), me, children);
-    // bot.json's inject: what its command knows starts the wake, before the events. Without it, the text is as it was.
-    const injected = await this.#inject(wake);
-    const text = injected === undefined ? rendered : `${injected}\n\n${rendered}`;
+    // bot.json's inject: what its command knows starts the wake, before the events. A wake handed over again keeps the
+    // text it got the first time. Without the key, the text is as it was.
+    const prepared = await this.#prepareInject(wake);
+    const text = prepared.text ?? (prepared.injected === undefined ? rendered : `${prepared.injected}\n\n${rendered}`);
     const event = waitedOn(wake);
     const about = event ?? wake.events.at(-1);
     const at = about?.thread ?? about?.message;
     // A wake handed over again (after a failed try, or at a start) steers when the agent works on its place by now, as
     // the waker would decide now: a later wake of the place that steers must not reach the agent before it.
     const steer = wake.reason === "steer" || this.isWorkingOn(wake.place.address);
-    const delivered = await this.#submit(wake.id, wake.reason, wake.place.address, text, steer, caller, at);
+    const delivered = await this.#submit(wake.id, wake.reason, wake.place.address, text, steer, caller, at, prepared.freeze);
     if (event) {
       // People wait on the bot for this wake: while its model cannot answer, Pots tells them so.
       await this.#sql
@@ -916,26 +918,43 @@ export class Bot implements WakeTarget {
   /**
    * bot.json's inject: a command's output at the start of this wake, run with the text of the wake's last event. It fails
    * open: empty output, a failure and a timeout add nothing, unless inject.onError says to report the failure. It runs at
-   * most once for a wake, also when the waker hands the wake over again: the attempt is kept before the command starts.
+   * most once for a wake, also when the waker hands the wake over again: the attempt and then the whole wake text are
+   * kept before the agent gets them, so a repeat uses that text and does not run the command again.
    */
-  async #inject(wake: PlaceWake): Promise<string | undefined> {
+  async #prepareInject(wake: PlaceWake): Promise<{ text?: string; injected?: string; freeze: boolean }> {
+    // The bot already took this wake: what the model got is stored with it, and the command does not run again.
+    const recorded = await this.#sql.get<{ text: string }>("SELECT text FROM bot_wakes WHERE id = ?", wake.id);
+    if (recorded) return { text: recorded.text, freeze: false };
+    const saved = await this.#sql.get<{ inject: string | null; text: string | null }>(
+      "SELECT inject, text FROM bot_wake_inject WHERE wake = ?",
+      wake.id,
+    );
+    if (saved !== undefined) {
+      return {
+        freeze: true,
+        ...(saved.text === null || saved.text === "" ? {} : { text: saved.text }),
+        ...(saved.inject === null || saved.inject === "" ? {} : { injected: saved.inject }),
+      };
+    }
     const setting = this.#definition.inject;
-    if (!setting) return undefined;
-    // The bot already took this wake: what it answered from is stored with it, and the command does not run again.
-    if (await this.#sql.get("SELECT 1 AS x FROM bot_wakes WHERE id = ?", wake.id)) return undefined;
-    const saved = await this.#sql.get<{ text: string | null }>("SELECT text FROM bot_wake_inject WHERE wake = ?", wake.id);
-    if (saved !== undefined) return saved.text === null || saved.text === "" ? undefined : saved.text;
+    // Without the key, and no attempt from when it had one: the wake is as it was.
+    if (setting === undefined) return { freeze: false };
+    // The agent already has this wake, and the key came later: do not run a command for it now.
+    if (await this.#agent.submitted(wake.id)) return { freeze: false };
     // A crash in the command adds nothing, rather than running the command twice for the same wake.
-    if ((await this.#sql.runCounted("INSERT OR IGNORE INTO bot_wake_inject (wake, text, at) VALUES (?, NULL, ?)", wake.id, Date.now())) === 0) return undefined;
-    const text = await injectText(setting, wake.events.at(-1), {
+    if ((await this.#sql.runCounted("INSERT OR IGNORE INTO bot_wake_inject (wake, inject, text, at) VALUES (?, NULL, NULL, ?)", wake.id, Date.now())) === 0) {
+      return { freeze: false };
+    }
+    const injected = await injectText(setting, wake.events.at(-1), {
       env: this.#commandEnv,
       cwd: this.paths.workspace,
       mask: (value) => this.#secrets.mask(value),
       stream: () => this.#secrets.stream(),
+      signal: this.#stopInjections.signal,
       print: this.#print,
     });
-    await this.#sql.run("UPDATE bot_wake_inject SET text = ? WHERE wake = ?", text ?? "", wake.id);
-    return text;
+    await this.#sql.run("UPDATE bot_wake_inject SET inject = ? WHERE wake = ?", injected ?? "", wake.id);
+    return { freeze: true, ...(injected === undefined ? {} : { injected }) };
   }
 
   responsibilities(): Promise<string> {
@@ -974,8 +993,20 @@ export class Bot implements WakeTarget {
     return delivered.submission;
   }
 
-  /** at: where in the place, the message or thread, when the wake is about one. */
-  async #submit(id: string, reason: string, place: Address | undefined, text: string, steer: boolean, caller?: TelemetrySpan, at?: Address): Promise<Delivered> {
+  /**
+   * at: where in the place, the message or thread, when the wake is about one. freeze: keep the whole text before the
+   * agent gets it, so a hand-over again stores and gives the same text.
+   */
+  async #submit(
+    id: string,
+    reason: string,
+    place: Address | undefined,
+    text: string,
+    steer: boolean,
+    caller?: TelemetrySpan,
+    at?: Address,
+    freeze = false,
+  ): Promise<Delivered> {
     // What the memory passes changed since the last wake, once, at the end of this one, as Claude Code tells it. Taken
     // at once, so two wakes never give the same note; not by a wake given again after a crash, which does not go out
     // again; and put back when the wake could not go out.
@@ -991,6 +1022,13 @@ export class Bot implements WakeTarget {
       const read = await this.#agent.readFiles().catch(() => new Set<string>());
       const stale = (paths: readonly string[]) => paths.filter((path) => basename(path) === "MEMORY.md" || read.has(path));
       text = [text, ...notes.map((note) => renderMemoryNote(note, stale([...note.written, ...note.deleted])))].join("\n\n");
+    }
+    if (freeze) {
+      // The text this wake got the first time wins: the agent keeps one submission per wake ID, so a later text would
+      // only disagree with what it read.
+      const saved = await this.#sql.get<{ text: string | null }>("SELECT text FROM bot_wake_inject WHERE wake = ?", id);
+      if (saved?.text != null && saved.text !== "") text = saved.text;
+      else await this.#sql.run("UPDATE bot_wake_inject SET text = ? WHERE wake = ?", text, id);
     }
     let submitted;
     try {

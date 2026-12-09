@@ -41,6 +41,11 @@ const temporary = () => {
   return folder;
 };
 
+async function waitUntil(check: () => boolean, ms = 2_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
 afterEach(() => {
   for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
 });
@@ -85,18 +90,56 @@ describe("inject", () => {
 
   it("stops a command that runs too long, and what it started, and adds nothing", async () => {
     const folder = temporary();
-    const marker = join(folder, "helper-alive");
+    const startedMarker = join(folder, "helper-started");
+    const laterMarker = join(folder, "helper-alive");
+    const helper = [
+      `require("node:fs").writeFileSync(${JSON.stringify(startedMarker)}, "started");`,
+      `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(laterMarker)}, "alive"), 700);`,
+    ].join("");
     const script = [
       'const { spawn } = require("node:child_process");',
-      `spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'alive'), 700)"], { stdio: "inherit" });`,
+      `spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { stdio: "inherit" });`,
       "setTimeout(() => {}, 60_000);",
     ].join("\n");
-    const started = Date.now();
-    const output = await injectText(setting({ command: [process.execPath, "-e", script], timeoutMs: 250 }), { text: "hello" }, environment());
+    const at = Date.now();
+    const output = await injectText(setting({ command: [process.execPath, "-e", script], timeoutMs: 500 }), { text: "hello" }, environment());
     expect(output).toBeUndefined();
-    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(Date.now() - at).toBeLessThan(10_000);
+    await waitUntil(() => existsSync(startedMarker), 1_000);
+    expect(existsSync(startedMarker)).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(existsSync(laterMarker)).toBe(false);
+  });
+
+  it("stops the command when the bot stops, and what it started", async () => {
+    const folder = temporary();
+    const marker = join(folder, "late");
+    const script = [
+      `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "late"), 500);`,
+      "setTimeout(() => {}, 60_000);",
+    ].join("\n");
+    const stopping = new AbortController();
+    const running = injectText(setting({ command: [process.execPath, "-e", script] }), { text: "hello" }, environment({ signal: stopping.signal }));
+    setTimeout(() => stopping.abort(), 150);
+    expect(await running).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 600));
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it("reads a character split between two writes", async () => {
+    const script = ["process.stdout.write(Buffer.from([0xe3]));", "setTimeout(() => process.stdout.write(Buffer.from([0x81, 0x82])), 20);"].join("\n");
+    expect(await injectText(setting({ command: [process.execPath, "-e", script] }), { text: "hello" }, environment())).toBe("あ");
+  });
+
+  it("takes a successful exit even when a helper holds the pipe", async () => {
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'spawn(process.execPath, ["-e", "setTimeout(() => {}, 500)"], { stdio: "inherit", detached: true }).unref();',
+      'process.stdout.write("done");',
+    ].join("\n");
+    const at = Date.now();
+    expect(await injectText(setting({ command: [process.execPath, "-e", script], timeoutMs: 3_000 }), { text: "hello" }, environment())).toBe("done");
+    expect(Date.now() - at).toBeLessThan(2_000);
   });
 
   it("keeps at most 8 KB of output, without cutting a character in two", async () => {
@@ -128,16 +171,33 @@ describe("inject", () => {
     const output = await injectText(setting({ command }), { text: "hello" }, { ...masked, env: { ...masked.env, INJECT_TEST: "here" } });
     expect(output).toBe("token [secret] from here");
 
-    // The secret sits where the 8 KB cut falls: no part of it may come through.
+    // The secret sits where the 8 KB cut falls: no part of it may come through. The full secret was masked to
+    // [secret], so the cut keeps only "[s" of that.
     const cut: [string, ...string[]] = [process.execPath, "-e", "process.stdout.write('a'.repeat(8_190) + 'SECRET-1234567890')"];
     const cutOutput = await injectText(setting({ command: cut }), { text: "hello" }, masked);
-    expect(cutOutput).not.toContain("SECRET");
+    expect(cutOutput).toBe("a".repeat(8_190) + "[s");
     expect(Buffer.byteLength(cutOutput!)).toBeLessThanOrEqual(INJECT_MAX_BYTES);
 
     printed.splice(0);
     const failing = setting({ command: [process.execPath, "-e", "console.error('SECRET-1234567890'); process.exit(1)"] });
     await injectText(failing, { text: "hello" }, masked);
     expect(printed).toEqual([["inject command failed", { error: "exit code 1: [secret]" }]]);
+  });
+
+  it("does not release a secret's start when a helper holds the pipe", async () => {
+    const folder = temporary();
+    const secretsFile = join(folder, "secrets.env");
+    writeFileSync(secretsFile, "TOKEN=SECRET-1234567890\n");
+    const secrets = new KnownSecrets(() => [secretsFile]);
+    const masked = environment({ mask: (text) => secrets.mask(text), stream: () => secrets.stream() });
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'process.stdout.write("a".repeat(8_190) + "SE");',
+      'spawn(process.execPath, ["-e", "setTimeout(() => {}, 500)"], { stdio: "inherit", detached: true }).unref();',
+    ].join("\n");
+    const output = await injectText(setting({ command: [process.execPath, "-e", script] }), { text: "hello" }, masked);
+    // "SE" is the start of the known secret: it is held by the masker, and a forced close must not flush it.
+    expect(output).toBe("a".repeat(8_190));
   });
 
   it("describes inject to the bot only when its bot.json has it", () => {
