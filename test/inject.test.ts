@@ -1,11 +1,12 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { type FakeModel, startFakeModel } from "./support/fake-model.ts";
-import { TestGateway, waitFor } from "./support/gateway.ts";
+import { agentRequests, type FakeModel, startFakeModel } from "./support/fake-model.ts";
+import { ME, TestGateway, waitFor } from "./support/gateway.ts";
 
 // bot.json's inject, from outside: a real gateway runs the command as a wake goes out, puts its output at the start of
-// the wake message, and stores that text with the wake.
+// the wake message, stores that text with the wake, and runs it at most once for a wake.
 
 let model: FakeModel;
 let gateway: TestGateway;
@@ -28,6 +29,26 @@ async function apply(change: (definition: Record<string, unknown>) => Record<str
 /** The text of the last wake the bot took. */
 const lastWake = () => gateway.query<{ text: string }>("SELECT text FROM bot_wakes ORDER BY rowid DESC LIMIT 1")[0]!.text;
 
+/** A program that writes what it prints to a file and counts its runs there. */
+function countingScript(folder: string): { script: string; counter: string; count: () => string } {
+  const script = join(folder, "recall.mjs");
+  const counter = join(folder, "recall-runs.txt");
+  writeFileSync(
+    script,
+    [
+      'import { readFileSync, writeFileSync } from "node:fs";',
+      "const counter = process.argv[2];",
+      "let runs = 0;",
+      'try { runs = Number(readFileSync(counter, "utf8")) || 0; } catch {}',
+      "runs += 1;",
+      "writeFileSync(counter, String(runs));",
+      'process.stdout.write(`RUN:${runs}`);',
+      "",
+    ].join("\n"),
+  );
+  return { script, counter, count: () => (existsSync(counter) ? readFileSync(counter, "utf8") : "0") };
+}
+
 describe("bot.json inject", { timeout: 90_000 }, () => {
   it("leaves a bot without the key as it was, and puts the command's output at the start of the wake with it", async () => {
     model = await startFakeModel();
@@ -47,11 +68,12 @@ describe("bot.json inject", { timeout: 90_000 }, () => {
     );
     await gateway.start();
 
-    // Without the key, the wake is exactly as it was.
+    // Without the key, the wake and the prompt are exactly as they were.
     gateway.say("general", "alice", "hello without inject");
     await waitFor(() => gateway.sent().length === 1, { what: "the reply without inject" });
     expect(lastWake()).toMatch(/^\[wake\] no mention/);
     expect(lastWake()).not.toContain("RECALL");
+    expect(agentRequests(model).at(-1)!.system).not.toContain("inject (");
 
     await apply((definition) => ({ ...definition, inject: { command: [process.execPath, script], timeoutMs: 500 } }));
 
@@ -92,7 +114,33 @@ describe("bot.json inject", { timeout: 90_000 }, () => {
     expect(lastWake()).toMatch(/^\[inject\] the command failed: exit code 3: recall broke\n\n\[wake\] no mention/);
   });
 
-  it("runs only for the people in onlyFrom, and explains a wrong shape or address", async () => {
+  it("runs the command once for a wake, also when the waker hands it over again", async () => {
+    model = await startFakeModel();
+    gateway = new TestGateway({ model });
+    const { script, counter, count } = countingScript(gateway.botDir);
+    await gateway.start();
+    await apply((definition) => ({ ...definition, inject: { command: [process.execPath, script, counter] } }));
+
+    // The first write of the wake fails, as a crash or a busy file does: the waker hands the same wake over again.
+    const db = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: 5_000 });
+    db.exec("CREATE TRIGGER fail_wake BEFORE INSERT ON bot_wakes BEGIN SELECT RAISE(ABORT, 'test'); END");
+    db.close();
+
+    gateway.say("general", "alice", `@${ME} look this up`);
+    await waitFor(() => gateway.output.some((line) => line.message === "the bot did not take a wake"), { what: "the failed hand-over" });
+    const again = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: 5_000 });
+    again.exec("DROP TRIGGER fail_wake");
+    again.close();
+
+    await waitFor(() => gateway.query("SELECT 1 AS x FROM bot_wakes").length === 1, { what: "the wake stored by the next try" });
+    await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
+    // One run of the command, and the text the model got is the text stored with the wake.
+    expect(count()).toBe("1");
+    expect(lastWake()).toMatch(/^RUN:1\n\n\[wake\] someone mentioned you/);
+    expect(agentRequests(model).some((request) => request.messages.some((message) => message.content.startsWith("RUN:1\n\n[wake]")))).toBe(true);
+  });
+
+  it("runs only for the people in onlyFrom, on the last event of a group, and explains a wrong shape or value", async () => {
     model = await startFakeModel();
     gateway = new TestGateway({ model });
     const script = join(gateway.botDir, "recall.mjs");
@@ -100,10 +148,18 @@ describe("bot.json inject", { timeout: 90_000 }, () => {
     await gateway.start();
     const errorFile = join(gateway.botDir, "bot.json.error");
 
-    // A wrong shape and an address that is not one of this bot's channels are refused, in words people can act on.
+    // A valid command may have an empty argument.
+    writeFileSync(definitionFile(), JSON.stringify({ ...readDefinition(), inject: { command: [process.execPath, script, ""] } }));
+    await waitFor(() => gateway.output.some((line) => line.message === "definition applied"), { what: "the empty argument's definition" });
+    expect(existsSync(errorFile)).toBe(false);
+
+    // A wrong shape, a timeout Node cannot hold, and an address that is not one of this bot's channels are refused.
     writeFileSync(definitionFile(), JSON.stringify({ ...readDefinition(), inject: { command: "node recall.mjs" } }));
     await waitFor(() => existsSync(errorFile), { what: "the error about command" });
     expect(readFileSync(errorFile, "utf8")).toContain('"inject" needs "command": the program and its arguments as a list, run without a shell');
+
+    writeFileSync(definitionFile(), JSON.stringify({ ...readDefinition(), inject: { command: [process.execPath, script], timeoutMs: 2_147_483_648 } }));
+    await waitFor(() => readFileSync(errorFile, "utf8").includes("must be a whole number of milliseconds from 1 to 2147483647"), { what: "the error about timeoutMs" });
 
     writeFileSync(definitionFile(), JSON.stringify({ ...readDefinition(), inject: { command: [process.execPath, script], onError: "shout" } }));
     await waitFor(() => readFileSync(errorFile, "utf8").includes('"onError" must be "wake", "log" or "none"'), { what: "the error about onError" });
@@ -114,12 +170,16 @@ describe("bot.json inject", { timeout: 90_000 }, () => {
     writeFileSync(definitionFile(), JSON.stringify({ ...readDefinition(), inject: { command: [process.execPath, script], onlyFrom: ["test:@alice"] } }));
     await waitFor(() => !existsSync(errorFile), { what: "bot.json.error to go" });
 
+    // A group whose first event is Bob's and last is Alice's runs it; the other way around does not.
     gateway.say("general", "bob", "hello from bob");
-    await waitFor(() => gateway.sent().length === 1, { what: "the reply to bob" });
-    expect(lastWake()).not.toContain("RECALL");
+    gateway.say("general", "alice", "and from alice");
+    await waitFor(() => gateway.sent().length === 1, { what: "the reply to the group" });
+    expect(lastWake()).toMatch(/^RECALL:and from alice\n\n\[wake\]/);
 
-    gateway.say("general", "alice", "hello from alice");
-    await waitFor(() => gateway.sent().length === 2, { what: "the reply to alice" });
-    expect(lastWake()).toMatch(/^RECALL:hello from alice\n\n\[wake\]/);
+    gateway.say("general", "alice", "first from alice");
+    gateway.say("general", "bob", "then from bob");
+    await waitFor(() => gateway.sent().length === 2, { what: "the reply to the other group" });
+    expect(lastWake()).toMatch(/^\[wake\]/);
+    expect(lastWake()).not.toContain("RECALL");
   });
 });

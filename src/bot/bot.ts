@@ -91,6 +91,11 @@ CREATE TABLE IF NOT EXISTS bot_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bot_wake_inject (
+  wake TEXT PRIMARY KEY,
+  text TEXT,
+  at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS bot_working (
   submission TEXT PRIMARY KEY,
   place TEXT NOT NULL,
@@ -104,6 +109,8 @@ CREATE TABLE IF NOT EXISTS bot_working (
 /** Columns added to tables of an earlier version. */
 /** The crash and hold files of a bot folder work only in the tests, whose gateways have this set. */
 const CRASH_TESTS = process.env.POTS_TEST_CRASH_FILES === "1";
+/** How long the text an inject command gave a wake is kept: a wake is delivered or given up long before. */
+const INJECT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 
 const ADDED_COLUMNS = [
   ["bot_wakes", "at_address", "TEXT"],
@@ -381,6 +388,8 @@ export class Bot implements WakeTarget {
   ): Promise<Bot> {
     await sql.exec(WAKES_SCHEMA);
     await addMissingColumns(sql, ADDED_COLUMNS);
+    // What inject gave wakes long delivered: their text is in bot_wakes, and the row only serves a delivery again.
+    await sql.run("DELETE FROM bot_wake_inject WHERE at < ?", Date.now() - INJECT_KEEP_MS);
     // The version whose prompt the conversation shows.
     const shownVersion = (await sql.all<{ value: string }>("SELECT value FROM bot_state WHERE key = 'prompt_version'"))[0]?.value;
 
@@ -472,6 +481,7 @@ export class Bot implements WakeTarget {
       machine,
       secretsDir: SECRETS_DIR,
       sharedMemory: MEMORY_DIR,
+      ...(current().inject === undefined ? {} : { inject: true }),
       ...(scopes ? { scopes: { slice: scopes.support.slice, prefix: scopes.prefix } } : {}),
     });
     // Pots' notes on the models signed in now: a login or a logout changes them, the main agent sees it from its next page.
@@ -905,15 +915,27 @@ export class Bot implements WakeTarget {
 
   /**
    * bot.json's inject: a command's output at the start of this wake, run with the text of the wake's last event. It fails
-   * open: empty output, a failure and a timeout add nothing, unless inject.onError says to report the failure.
+   * open: empty output, a failure and a timeout add nothing, unless inject.onError says to report the failure. It runs at
+   * most once for a wake, also when the waker hands the wake over again: the attempt is kept before the command starts.
    */
-  #inject(wake: PlaceWake): Promise<string | undefined> {
-    return injectText(this.#definition.inject, wake.events.at(-1), {
+  async #inject(wake: PlaceWake): Promise<string | undefined> {
+    const setting = this.#definition.inject;
+    if (!setting) return undefined;
+    // The bot already took this wake: what it answered from is stored with it, and the command does not run again.
+    if (await this.#sql.get("SELECT 1 AS x FROM bot_wakes WHERE id = ?", wake.id)) return undefined;
+    const saved = await this.#sql.get<{ text: string | null }>("SELECT text FROM bot_wake_inject WHERE wake = ?", wake.id);
+    if (saved !== undefined) return saved.text === null || saved.text === "" ? undefined : saved.text;
+    // A crash in the command adds nothing, rather than running the command twice for the same wake.
+    if ((await this.#sql.runCounted("INSERT OR IGNORE INTO bot_wake_inject (wake, text, at) VALUES (?, NULL, ?)", wake.id, Date.now())) === 0) return undefined;
+    const text = await injectText(setting, wake.events.at(-1), {
       env: this.#commandEnv,
       cwd: this.paths.workspace,
-      mask: (text) => this.#secrets.mask(text),
+      mask: (value) => this.#secrets.mask(value),
+      stream: () => this.#secrets.stream(),
       print: this.#print,
     });
+    await this.#sql.run("UPDATE bot_wake_inject SET text = ? WHERE wake = ?", text ?? "", wake.id);
+    return text;
   }
 
   responsibilities(): Promise<string> {
@@ -991,6 +1013,8 @@ export class Bot implements WakeTarget {
       submission,
       place && at ? at : null,
     );
+    // The wake is stored with its text: a delivery again reads that, not the inject command's row.
+    await this.#sql.run("DELETE FROM bot_wake_inject WHERE wake = ?", id).catch(() => {});
     return { submission, run: trace };
   }
 

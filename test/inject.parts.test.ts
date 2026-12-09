@@ -1,17 +1,29 @@
-import { describe, expect, it } from "vitest";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { botPaths } from "../src/bot/definition.ts";
 import { INJECT_EVENT_MAX, INJECT_MAX_BYTES, type InjectEnvironment, type InjectSetting, injectText } from "../src/bot/inject.ts";
+import { folderSection, type PromptFacts } from "../src/bot/prompt.ts";
+import { KnownSecrets } from "../src/core/secrets.ts";
 
-// bot.json's inject on its own: a command run without a shell, with the wake's last text, a timeout and an 8 KB limit.
+// bot.json's inject on its own: a command run without a shell, with the wake's last text, a timeout, an 8 KB limit and
+// its output masked as a command's output is.
 
 const printed: unknown[][] = [];
+const folders: string[] = [];
 
-const environment = (overrides: Partial<InjectEnvironment> = {}): InjectEnvironment => ({
-  env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
-  cwd: process.cwd(),
-  mask: (text) => text,
-  print: (message, data) => printed.push([message, data]),
-  ...overrides,
-});
+const environment = (overrides: Partial<InjectEnvironment> = {}): InjectEnvironment => {
+  const mask = overrides.mask ?? ((text: string) => text);
+  return {
+    env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    cwd: process.cwd(),
+    mask,
+    stream: () => ({ write: mask, flush: () => "" }),
+    print: (message, data) => printed.push([message, data]),
+    ...overrides,
+  };
+};
 
 const setting = (overrides: Partial<InjectSetting> = {}): InjectSetting => ({
   command: [process.execPath, "-e", "process.stdout.write(process.argv[1] ?? '')"],
@@ -23,6 +35,16 @@ const setting = (overrides: Partial<InjectSetting> = {}): InjectSetting => ({
 
 const person = (address: string) => ({ address, name: address });
 
+const temporary = () => {
+  const folder = mkdtempSync(join(tmpdir(), "pots-inject-"));
+  folders.push(folder);
+  return folder;
+};
+
+afterEach(() => {
+  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+});
+
 describe("inject", () => {
   it("runs the command with the event's text as one argument, without a shell, and returns its output", async () => {
     const text = "what did we decide? ; touch /tmp/pots-inject-should-not-exist $(whoami)";
@@ -30,9 +52,11 @@ describe("inject", () => {
     expect(output).toBe(text);
   });
 
-  it("cuts the event's text before it runs the command", async () => {
-    const output = await injectText(setting(), { text: "x".repeat(INJECT_EVENT_MAX + 50) }, environment());
-    expect(output).toBe("x".repeat(INJECT_EVENT_MAX));
+  it("passes an empty argument, as argv may hold one, and cuts the event's text before it runs", async () => {
+    const command: [string, ...string[]] = [process.execPath, "-e", "process.stdout.write(JSON.stringify(process.argv.slice(1)))", "", "x"];
+    const output = await injectText(setting({ command }), { text: "t" }, environment());
+    expect(JSON.parse(output!)).toEqual(["", "x", "t"]);
+    expect(await injectText(setting(), { text: "x".repeat(INJECT_EVENT_MAX + 50) }, environment())).toBe("x".repeat(INJECT_EVENT_MAX));
   });
 
   it("adds nothing for empty output", async () => {
@@ -54,17 +78,35 @@ describe("inject", () => {
     expect(printed).toEqual([]);
   });
 
-  it("stops a command that runs too long, and adds nothing", async () => {
-    const started = Date.now();
-    const output = await injectText(setting({ command: [process.execPath, "-e", "setTimeout(() => {}, 60_000)"], timeoutMs: 200 }), { text: "hello" }, environment());
-    expect(output).toBeUndefined();
-    expect(Date.now() - started).toBeLessThan(10_000);
+  it("adds nothing when a full 8 KB of output comes with a failure", async () => {
+    const command: [string, ...string[]] = [process.execPath, "-e", "process.stdout.write('x'.repeat(8192)); process.exit(3)"];
+    expect(await injectText(setting({ command }), { text: "hello" }, environment())).toBeUndefined();
   });
 
-  it("keeps at most 8 KB of output", async () => {
+  it("stops a command that runs too long, and what it started, and adds nothing", async () => {
+    const folder = temporary();
+    const marker = join(folder, "helper-alive");
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      `spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'alive'), 700)"], { stdio: "inherit" });`,
+      "setTimeout(() => {}, 60_000);",
+    ].join("\n");
+    const started = Date.now();
+    const output = await injectText(setting({ command: [process.execPath, "-e", script], timeoutMs: 250 }), { text: "hello" }, environment());
+    expect(output).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(10_000);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("keeps at most 8 KB of output, without cutting a character in two", async () => {
     const output = await injectText(setting({ command: [process.execPath, "-e", "process.stdout.write('x'.repeat(20_000))"] }), { text: "hello" }, environment());
     expect(output).toHaveLength(INJECT_MAX_BYTES);
     expect(Buffer.byteLength(output!)).toBe(INJECT_MAX_BYTES);
+
+    const japanese = await injectText(setting({ command: [process.execPath, "-e", "process.stdout.write('あ'.repeat(4_000))"] }), { text: "hello" }, environment());
+    expect(Buffer.byteLength(japanese!)).toBeLessThanOrEqual(INJECT_MAX_BYTES);
+    expect(japanese).toBe("あ".repeat(2_730));
   });
 
   it("runs only for the people in onlyFrom, and for everyone without it", async () => {
@@ -75,15 +117,41 @@ describe("inject", () => {
     expect(await injectText(setting(), { text: "hello", person: person("test:@bob") }, environment())).toBe("hello");
   });
 
-  it("masks what its output and its failures hold, and runs in the environment it is given", async () => {
-    const mask = (text: string) => text.replaceAll("SECRET-12345", "[secret]");
-    const command: [string, ...string[]] = [process.execPath, "-e", "process.stdout.write(`token SECRET-12345 from ${process.env.INJECT_TEST ?? '?'}`)"];
-    const output = await injectText(setting({ command }), { text: "hello" }, environment({ env: { ...environment().env, INJECT_TEST: "here" }, mask }));
+  it("masks what its output and its failures hold, also when the output is cut, and runs in the environment it is given", async () => {
+    const folder = temporary();
+    const secretsFile = join(folder, "secrets.env");
+    writeFileSync(secretsFile, "TOKEN=SECRET-1234567890\n");
+    const secrets = new KnownSecrets(() => [secretsFile]);
+    const masked = environment({ mask: (text) => secrets.mask(text), stream: () => secrets.stream() });
+
+    const command: [string, ...string[]] = [process.execPath, "-e", "process.stdout.write(`token SECRET-1234567890 from ${process.env.INJECT_TEST ?? '?'}`)"];
+    const output = await injectText(setting({ command }), { text: "hello" }, { ...masked, env: { ...masked.env, INJECT_TEST: "here" } });
     expect(output).toBe("token [secret] from here");
 
+    // The secret sits where the 8 KB cut falls: no part of it may come through.
+    const cut: [string, ...string[]] = [process.execPath, "-e", "process.stdout.write('a'.repeat(8_190) + 'SECRET-1234567890')"];
+    const cutOutput = await injectText(setting({ command: cut }), { text: "hello" }, masked);
+    expect(cutOutput).not.toContain("SECRET");
+    expect(Buffer.byteLength(cutOutput!)).toBeLessThanOrEqual(INJECT_MAX_BYTES);
+
     printed.splice(0);
-    const failing = setting({ command: [process.execPath, "-e", "console.error('SECRET-12345'); process.exit(1)"] });
-    await injectText(failing, { text: "hello" }, environment({ mask }));
+    const failing = setting({ command: [process.execPath, "-e", "console.error('SECRET-1234567890'); process.exit(1)"] });
+    await injectText(failing, { text: "hello" }, masked);
     expect(printed).toEqual([["inject command failed", { error: "exit code 1: [secret]" }]]);
+  });
+
+  it("describes inject to the bot only when its bot.json has it", () => {
+    const facts: PromptFacts = {
+      id: "ada",
+      name: "Ada",
+      paths: botPaths(join(process.cwd(), "bots", "ada")),
+      botsDir: join(process.cwd(), "bots"),
+      pots: "pots",
+      machine: { os: "Linux 6.8 (arm64)", hostname: "box", user: "ada", shell: "bash" },
+      secretsDir: join(process.cwd(), "secrets"),
+      sharedMemory: join(process.cwd(), "memory"),
+    };
+    expect(folderSection(facts)).not.toContain("inject (");
+    expect(folderSection({ ...facts, inject: true })).toContain("inject (");
   });
 });

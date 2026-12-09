@@ -17,6 +17,14 @@
 (* place one after the other; the model lets them overlap, which includes  *)
 (* that order.                                                             *)
 (*                                                                         *)
+(* bot.json's inject runs a command before a place's wake reaches the  *)
+(* agent, and its output starts the wake message. It starts at most    *)
+(* once for a wake ID, also when the process dies in the middle of it: *)
+(* the code keeps the attempt in bot_wake_inject before the command    *)
+(* runs, and a crash after that adds nothing rather than running it    *)
+(* twice. That is the Inject step, between RecordWake and DeliverWake; *)
+(* a crash there loses only what the command would have added.         *)
+(*                                                                         *)
 (* Some events the log decides as it writes them, with no wake (LogOnly): *)
 (* the bot's own, deletes, a click that opened a form, and the unlisted    *)
 (* ones, whose person, place and thread are not in their channel's        *)
@@ -62,13 +70,14 @@ VARIABLES
     text,        \* events whose platform data is on disk whole: gw_inbox.raw, and the log's rows
     wakes,       \* wake IDs the agent got; pi-durable keeps one submission per ID
     woken,       \* in how many different wakes each event reached the agent
+    injected,    \* wake IDs whose inject command started, in bot_wake_inject
     \* In memory: lost in a crash
     queue,       \* inbox events waiting to be applied, in order
     batch,       \* the waker's events that wait for a decision
     deciding,    \* wakes in progress: [events, reason, id, step]
     crashes
 
-vars == <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, deciding, crashes>>
+vars == <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, deciding, crashes, injected>>
 
 Init ==
     /\ acked = {}
@@ -84,6 +93,7 @@ Init ==
     /\ text = {}
     /\ wakes = {}
     /\ woken = [e \in Events |-> 0]
+    /\ injected = {}
     /\ queue = <<>>
     /\ batch = {}
     /\ deciding = {}
@@ -96,7 +106,7 @@ Deliver(e) ==
     /\ e \in acked => repeats[e] < MaxRepeats
     /\ repeats' = IF e \in acked THEN [repeats EXCEPT ![e] = @ + 1] ELSE repeats
     /\ receiving' = [receiving EXCEPT ![e] = "storing"]
-    /\ UNCHANGED <<acked, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, deciding, crashes>>
+    /\ UNCHANGED <<acked, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, deciding, crashes, injected>>
 
 \* gateway #receive: log.addInbox, then queue it. A known event ID is dropped.
 Store(e) ==
@@ -108,14 +118,14 @@ Store(e) ==
                /\ text' = text \cup {e}
           ELSE UNCHANGED <<inbox, received, queue, text>>
     /\ receiving' = [receiving EXCEPT ![e] = "stored"]
-    /\ UNCHANGED <<acked, repeats, logged, row, nextRow, decided, pending, wakes, woken, batch, deciding, crashes>>
+    /\ UNCHANGED <<acked, repeats, logged, row, nextRow, decided, pending, wakes, woken, batch, deciding, crashes, injected>>
 
 \* sink.receive resolved: the adapter acknowledges the event.
 Ack(e) ==
     /\ receiving[e] = "stored"
     /\ acked' = acked \cup {e}
     /\ receiving' = [receiving EXCEPT ![e] = "no"]
-    /\ UNCHANGED <<repeats, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, deciding, crashes>>
+    /\ UNCHANGED <<repeats, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, deciding, crashes, injected>>
 
 \* log.apply, one inbox event at a time: write the event and mark the inbox row done in one transaction, then give the
 \* new event to the waker. An event the log decides as it writes it is decided in that transaction and never reaches
@@ -135,7 +145,7 @@ Apply ==
               ELSE /\ batch' = batch \cup {e}
                    /\ UNCHANGED decided
     /\ queue' = Tail(queue)
-    /\ UNCHANGED <<acked, repeats, receiving, received, pending, wakes, woken, deciding, crashes>>
+    /\ UNCHANGED <<acked, repeats, receiving, received, pending, wakes, woken, deciding, crashes, injected>>
 
 \* The waker's timer fires: the whole batch is decided, with a reason. Reading its text and waiting for its files come
 \* before RecordWake and change nothing the model tracks (saved files are not in it); a crash in that time leaves the
@@ -144,7 +154,7 @@ Flush ==
     /\ batch # {}
     /\ \E r \in Reasons : deciding' = deciding \cup {[events |-> batch, reason |-> r, id |-> <<>>, step |-> "record"]}
     /\ batch' = {}
-    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, crashes>>
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, crashes, injected>>
 
 \* The wake ID is "<reason>:<place>:<row ID of the last event>".
 WakeId(d) == <<d.reason, CHOOSE n \in {row[e] : e \in d.events} : \A e \in d.events : row[e] <= n>>
@@ -155,8 +165,17 @@ RecordWake(d) ==
     /\ d.step = "record"
     /\ decided' = decided \cup d.events
     /\ pending' = pending \cup {[id |-> WakeId(d), events |-> d.events]}
-    /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.id = WakeId(d), !.step = "deliver"]}
-    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, text, wakes, woken, queue, batch, crashes>>
+    /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.id = WakeId(d), !.step = "inject"]}
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, text, wakes, woken, queue, batch, crashes, injected>>
+
+\* target.deliver's inject step: run bot.json's command once for the wake ID. The attempt is durable before the command
+\* runs, so a crash here loses only what it would have added, and a delivery again does not run it.
+Inject(d) ==
+    /\ d \in deciding
+    /\ d.step = "inject"
+    /\ injected' = injected \cup {d.id}
+    /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.step = "deliver"]}
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, crashes>>
 
 \* target.deliver: the agent gets the wake. The same wake ID is one submission.
 DeliverWake(d) ==
@@ -167,7 +186,7 @@ DeliverWake(d) ==
           ELSE /\ wakes' = wakes \cup {d.id}
                /\ woken' = [e \in Events |-> IF e \in d.events THEN woken[e] + 1 ELSE woken[e]]
     /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.step = "forget"]}
-    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, queue, batch, crashes>>
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, queue, batch, crashes, injected>>
 
 \* target.deliver fails after the agent got the wake (a failure before it changes nothing here). The waker tries again
 \* with the same ID (DeliverWake), and the place's next group waits. When its tries run out or the gateway stops, the
@@ -178,7 +197,7 @@ DeliverFails(d) ==
     /\ d.id \notin wakes
     /\ wakes' = wakes \cup {d.id}
     /\ woken' = [e \in Events |-> IF e \in d.events THEN woken[e] + 1 ELSE woken[e]]
-    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, queue, batch, deciding, crashes>>
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, queue, batch, deciding, crashes, injected>>
 
 \* log.wakeDelivered: the bot has it.
 ForgetWake(d) ==
@@ -186,7 +205,7 @@ ForgetWake(d) ==
     /\ d.step = "forget"
     /\ pending' = {p \in pending : p.id # d.id}
     /\ deciding' = deciding \ {d}
-    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, text, wakes, woken, queue, batch, crashes>>
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, text, wakes, woken, queue, batch, crashes, injected>>
 
 \* The process dies between any two steps. Gateway.start: the pending wakes are delivered again with their IDs, the
 \* undecided events go to the waker, then the inbox events that were not applied are queued again, in order.
@@ -196,14 +215,15 @@ CrashAndRestart ==
     /\ receiving' = [e \in Events |-> "no"]
     /\ batch' = {e \in Events : row[e] > 0 /\ e \notin decided}
     /\ queue' = SelectSeq(received, LAMBDA e : inbox[e] = "new")
-    /\ deciding' = {[events |-> p.events, reason |-> "again", id |-> p.id, step |-> "deliver"] : p \in pending}
-    /\ UNCHANGED <<acked, repeats, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken>>
+    /\ deciding' = {[events |-> p.events, reason |-> "again", id |-> p.id,
+                     step |-> IF p.id \in injected THEN "deliver" ELSE "inject"] : p \in pending}
+    /\ UNCHANGED <<acked, repeats, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, injected>>
 
 Next ==
     \/ \E e \in Events : Deliver(e) \/ Store(e) \/ Ack(e)
     \/ Apply
     \/ Flush
-    \/ \E d \in deciding : RecordWake(d) \/ DeliverWake(d) \/ DeliverFails(d) \/ ForgetWake(d)
+    \/ \E d \in deciding : RecordWake(d) \/ Inject(d) \/ DeliverWake(d) \/ DeliverFails(d) \/ ForgetWake(d)
     \/ CrashAndRestart
 
 \* The platform keeps delivering an event until it is acknowledged, and the gateway keeps working.
@@ -212,7 +232,7 @@ Fairness ==
     /\ \A e \in Events : WF_vars(Store(e)) /\ WF_vars(Ack(e))
     /\ WF_vars(Apply)
     /\ WF_vars(Flush)
-    /\ WF_vars(\E d \in deciding : RecordWake(d) \/ DeliverWake(d) \/ ForgetWake(d))
+    /\ WF_vars(\E d \in deciding : RecordWake(d) \/ Inject(d) \/ DeliverWake(d) \/ ForgetWake(d))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 

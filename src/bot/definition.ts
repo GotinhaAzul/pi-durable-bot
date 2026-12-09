@@ -137,6 +137,8 @@ export const BOT_ID = /^[a-z0-9][a-z0-9_-]*$/;
 
 const PROVIDER_MODEL = /^[^/]+\/.+$/;
 const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+/** The longest wait a timer can take: more is scheduled at once, as Node does. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** bot.json as a schema: the checks, the defaults and the types. */
 const Definition = Schema.Struct({
@@ -166,8 +168,11 @@ const Definition = Schema.Struct({
   outage: Schema.optionalKey(Schema.Record(Schema.String, Schema.String.check(Schema.isNonEmpty()))),
   inject: Schema.optionalKey(
     Schema.Struct({
-      command: Schema.NonEmptyArray(Schema.String.check(Schema.isNonEmpty())),
-      timeoutMs: Schema.Finite.check(Schema.isGreaterThan(0)).pipe(Schema.withDecodingDefaultKey(Effect.succeed(3_000))),
+      // An argument may be empty, as it may be in argv; only the program itself may not.
+      command: Schema.NonEmptyArray(Schema.String),
+      timeoutMs: Schema.Finite.check(Schema.makeFilter((ms) => Number.isInteger(ms) && ms > 0 && ms <= MAX_TIMEOUT_MS)).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed(3_000)),
+      ),
       onError: Schema.Literals(["wake", "log", "none"] as const).pipe(Schema.withDecodingDefaultKey(Effect.succeed("log" as const))),
       onlyFrom: Schema.Array(Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
     }),
@@ -215,7 +220,7 @@ function problem(raw: unknown, issue: { message: string; path?: readonly (Proper
     case "inject":
       if (path.length === 1) return `"inject" must be an object such as {"command": ["node", "/path/to/recall.mjs"], "timeoutMs": 3000, "onError": "log", "onlyFrom": ["telegram:@123456789"]}`;
       if (path[1] === "command") return `"inject" needs "command": the program and its arguments as a list, run without a shell, such as ["node", "/path/to/recall.mjs"]`;
-      if (path[1] === "timeoutMs") return `"inject": "timeoutMs" must be a number of milliseconds greater than 0`;
+      if (path[1] === "timeoutMs") return `"inject": "timeoutMs" must be a whole number of milliseconds from 1 to ${MAX_TIMEOUT_MS}`;
       if (path[1] === "onError") return `"inject": "onError" must be "wake", "log" or "none"`;
       if (path[1] === "onlyFrom") return `"inject": "onlyFrom" must be a list of addresses, such as ["telegram:@123456789"]`;
       return `"inject": ${issue.message}`;
@@ -270,6 +275,9 @@ export function readDefinition(file: string): { definition: BotDefinition; text:
         `${file}: channel ${channel.id}: ${JSON.stringify(stranger)} in "wakeFrom" is not an address of this channel; use the address the log gives, such as "${channel.id}:@123456789"`,
       );
     }
+  }
+  if (decoded.inject !== undefined && decoded.inject.command[0] === "") {
+    throw new Error(`${file}: ${problem(raw, { message: "the program is empty", path: ["inject", "command"] })}`);
   }
   for (const address of decoded.inject?.onlyFrom ?? []) {
     const known = decoded.channels.some((channel) => address.startsWith(`${channel.id}:`) && address.length > channel.id.length + 1);
