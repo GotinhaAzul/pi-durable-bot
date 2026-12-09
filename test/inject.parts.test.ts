@@ -64,6 +64,21 @@ describe("inject", () => {
     expect(await injectText(setting(), { text: "x".repeat(INJECT_EVENT_MAX + 50) }, environment())).toBe("x".repeat(INJECT_EVENT_MAX));
   });
 
+  it("does not time out at once for the largest timeout, and fails open when it cannot start", async () => {
+    const command: [string, ...string[]] = [process.execPath, "-e", "process.stdout.write('ok')"];
+    expect(await injectText(setting({ command, timeoutMs: 2_147_483_647 }), { text: "hello" }, environment())).toBe("ok");
+
+    printed.splice(0);
+    expect(await injectText(setting(), { text: "hello" }, environment({ cwd: "/pots-no-such-folder" }))).toBeUndefined();
+    expect(printed).toHaveLength(1);
+
+    const stopped = new AbortController();
+    stopped.abort();
+    printed.splice(0);
+    expect(await injectText(setting(), { text: "hello" }, environment({ cwd: "/pots-no-such-folder", signal: stopped.signal }))).toBeUndefined();
+    expect(printed).toEqual([]);
+  });
+
   it("adds nothing for empty output", async () => {
     const output = await injectText(setting({ command: [process.execPath, "-e", ""] }), { text: "hello" }, environment());
     expect(output).toBeUndefined();

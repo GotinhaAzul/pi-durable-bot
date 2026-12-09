@@ -94,7 +94,6 @@ CREATE TABLE IF NOT EXISTS bot_state (
 CREATE TABLE IF NOT EXISTS bot_wake_inject (
   wake TEXT PRIMARY KEY,
   inject TEXT,
-  text TEXT,
   at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS bot_working (
@@ -900,7 +899,7 @@ export class Bot implements WakeTarget {
     // A wake handed over again (after a failed try, or at a start) steers when the agent works on its place by now, as
     // the waker would decide now: a later wake of the place that steers must not reach the agent before it.
     const steer = wake.reason === "steer" || this.isWorkingOn(wake.place.address);
-    const delivered = await this.#submit(wake.id, wake.reason, wake.place.address, text, steer, caller, at, prepared.freeze);
+    const delivered = await this.#submit(wake.id, wake.reason, wake.place.address, text, steer, caller, at);
     if (event) {
       // People wait on the bot for this wake: while its model cannot answer, Pots tells them so.
       await this.#sql
@@ -921,30 +920,19 @@ export class Bot implements WakeTarget {
    * most once for a wake, also when the waker hands the wake over again: the attempt and then the whole wake text are
    * kept before the agent gets them, so a repeat uses that text and does not run the command again.
    */
-  async #prepareInject(wake: PlaceWake): Promise<{ text?: string; injected?: string; freeze: boolean }> {
-    // The bot already took this wake: what the model got is stored with it, and the command does not run again.
+  async #prepareInject(wake: PlaceWake): Promise<{ text?: string; injected?: string }> {
+    // The bot already took this wake: what the model got is stored with it in bot_wakes, and the command does not run.
     const recorded = await this.#sql.get<{ text: string }>("SELECT text FROM bot_wakes WHERE id = ?", wake.id);
-    if (recorded) return { text: recorded.text, freeze: false };
-    const saved = await this.#sql.get<{ inject: string | null; text: string | null }>(
-      "SELECT inject, text FROM bot_wake_inject WHERE wake = ?",
-      wake.id,
-    );
-    if (saved !== undefined) {
-      return {
-        freeze: true,
-        ...(saved.text === null || saved.text === "" ? {} : { text: saved.text }),
-        ...(saved.inject === null || saved.inject === "" ? {} : { injected: saved.inject }),
-      };
-    }
+    if (recorded) return { text: recorded.text };
+    const saved = await this.#sql.get<{ inject: string | null }>("SELECT inject FROM bot_wake_inject WHERE wake = ?", wake.id);
+    if (saved !== undefined) return saved.inject === null || saved.inject === "" ? {} : { injected: saved.inject };
     const setting = this.#definition.inject;
     // Without the key, and no attempt from when it had one: the wake is as it was.
-    if (setting === undefined) return { freeze: false };
+    if (setting === undefined) return {};
     // The agent already has this wake, and the key came later: do not run a command for it now.
-    if (await this.#agent.submitted(wake.id)) return { freeze: false };
-    // A crash in the command adds nothing, rather than running the command twice for the same wake.
-    if ((await this.#sql.runCounted("INSERT OR IGNORE INTO bot_wake_inject (wake, inject, text, at) VALUES (?, NULL, NULL, ?)", wake.id, Date.now())) === 0) {
-      return { freeze: false };
-    }
+    if (await this.#agent.submitted(wake.id)) return {};
+    // The attempt is kept before the command runs: a crash in it adds nothing rather than running it twice.
+    if ((await this.#sql.runCounted("INSERT OR IGNORE INTO bot_wake_inject (wake, inject, at) VALUES (?, NULL, ?)", wake.id, Date.now())) === 0) return {};
     const injected = await injectText(setting, wake.events.at(-1), {
       env: this.#commandEnv,
       cwd: this.paths.workspace,
@@ -954,7 +942,7 @@ export class Bot implements WakeTarget {
       print: this.#print,
     });
     await this.#sql.run("UPDATE bot_wake_inject SET inject = ? WHERE wake = ?", injected ?? "", wake.id);
-    return { freeze: true, ...(injected === undefined ? {} : { injected }) };
+    return injected === undefined ? {} : { injected };
   }
 
   responsibilities(): Promise<string> {
@@ -976,7 +964,7 @@ export class Bot implements WakeTarget {
   async #deliverChildFailure(failure: ChildFailure): Promise<string> {
     // Handed over before a restart: the same submission, and no second wake in the trace.
     const id = failureRequestId(failure.reporter);
-    const before = (await this.#sql.all<{ submission: string }>("SELECT submission FROM bot_wakes WHERE id = ?", id))[0];
+    const before = (await this.#sql.all<{ submission: string }>("SELECT submission FROM bot_wakes WHERE id = ? AND submission IS NOT NULL", id))[0];
     if (before) return before.submission;
     const text = renderChildFailure(failure, await this.#agent.contextStatus());
     const place = failure.child.place;
@@ -993,20 +981,8 @@ export class Bot implements WakeTarget {
     return delivered.submission;
   }
 
-  /**
-   * at: where in the place, the message or thread, when the wake is about one. freeze: keep the whole text before the
-   * agent gets it, so a hand-over again stores and gives the same text.
-   */
-  async #submit(
-    id: string,
-    reason: string,
-    place: Address | undefined,
-    text: string,
-    steer: boolean,
-    caller?: TelemetrySpan,
-    at?: Address,
-    freeze = false,
-  ): Promise<Delivered> {
+  /** at: where in the place, the message or thread, when the wake is about one. */
+  async #submit(id: string, reason: string, place: Address | undefined, text: string, steer: boolean, caller?: TelemetrySpan, at?: Address): Promise<Delivered> {
     // What the memory passes changed since the last wake, once, at the end of this one, as Claude Code tells it. Taken
     // at once, so two wakes never give the same note; not by a wake given again after a crash, which does not go out
     // again; and put back when the wake could not go out.
@@ -1014,44 +990,57 @@ export class Bot implements WakeTarget {
     const again = await this.#agent.submitted(id);
     const notes = again ? [] : this.#notes.splice(0);
     const left = again ? undefined : this.#left;
-    if (left) {
-      this.#left = undefined;
-      text = `${text}\n\n${left}`;
-    }
-    if (notes.length > 0) {
-      const read = await this.#agent.readFiles().catch(() => new Set<string>());
-      const stale = (paths: readonly string[]) => paths.filter((path) => basename(path) === "MEMORY.md" || read.has(path));
-      text = [text, ...notes.map((note) => renderMemoryNote(note, stale([...note.written, ...note.deleted])))].join("\n\n");
-    }
-    if (freeze) {
-      // The text this wake got the first time wins: the agent keeps one submission per wake ID, so a later text would
-      // only disagree with what it read.
-      const saved = await this.#sql.get<{ text: string | null }>("SELECT text FROM bot_wake_inject WHERE wake = ?", id);
-      if (saved?.text != null && saved.text !== "") text = saved.text;
-      else await this.#sql.run("UPDATE bot_wake_inject SET text = ? WHERE wake = ?", text, id);
+    // A wake that was kept before an earlier try has the text the model got, notes and all. Use it, not a new render.
+    const existing = await this.#sql.get<{ text: string; submission: string | null }>("SELECT text, submission FROM bot_wakes WHERE id = ?", id);
+    if (existing) {
+      text = existing.text;
+      // Notes taken now are not in the text the wake already has: the next wake gives them.
+      if (notes.length > 0) this.#notes.unshift(...notes);
+    } else {
+      if (left) {
+        this.#left = undefined;
+        text = `${text}\n\n${left}`;
+      }
+      if (notes.length > 0) {
+        const read = await this.#agent.readFiles().catch(() => new Set<string>());
+        const stale = (paths: readonly string[]) => paths.filter((path) => basename(path) === "MEMORY.md" || read.has(path));
+        text = [text, ...notes.map((note) => renderMemoryNote(note, stale([...note.written, ...note.deleted])))].join("\n\n");
+      }
+      // The wake's text is stored before the agent gets it, so a delivery again uses the same text.
+      try {
+        await this.#sql.run(
+          "INSERT INTO bot_wakes (id, at, reason, place, text, submission, at_address) VALUES (?, ?, ?, ?, ?, NULL, ?)",
+          id,
+          Date.now(),
+          reason,
+          place ?? null,
+          text,
+          place && at ? at : null,
+        );
+      } catch (error) {
+        this.#notes.unshift(...notes);
+        this.#left ??= left;
+        throw error;
+      }
     }
     let submitted;
     try {
       submitted = await this.#agent.submit({ id, text, steer, data: { reason, ...(place ? { place } : {}) }, caller });
     } catch (error) {
-      this.#notes.unshift(...notes);
-      this.#left ??= left;
+      // A wake the agent never got is not a wake it was woken by: the next try stores and gives it again. If the submit
+      // did commit before it failed, the row and its notes stay as the model got them.
+      const committed = await this.#agent.submitted(id).catch(() => true);
+      if (!committed) {
+        if (!existing) await this.#sql.run("DELETE FROM bot_wakes WHERE id = ? AND submission IS NULL", id).catch(() => {});
+        this.#notes.unshift(...notes);
+        this.#left ??= left;
+      }
       throw error;
     }
     const { id: submission, trace } = submitted;
     if (place) this.#submissionPlaces.set(submission, place);
     if (place && at) this.#submissionAt.set(submission, at);
-    await this.#sql.run(
-      "INSERT OR IGNORE INTO bot_wakes (id, at, reason, place, text, submission, at_address) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      id,
-      Date.now(),
-      reason,
-      place ?? null,
-      text,
-      submission,
-      place && at ? at : null,
-    );
-    // The wake is stored with its text: a delivery again reads that, not the inject command's row.
+    await this.#sql.run("UPDATE bot_wakes SET submission = ?, at_address = COALESCE(at_address, ?) WHERE id = ?", submission, place && at ? at : null, id);
     await this.#sql.run("DELETE FROM bot_wake_inject WHERE wake = ?", id).catch(() => {});
     return { submission, run: trace };
   }

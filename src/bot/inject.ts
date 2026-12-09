@@ -31,6 +31,8 @@ const STDERR_MAX = 1_024;
 const CLOSE_GRACE_MS = 100;
 /** Past the timeout, how long before Pots stops the supervisor itself: it starts after a moment and stops the command. */
 const SUPERVISOR_GRACE_MS = 2_000;
+/** The longest delay Node's timers take: more fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /**
  * A program around the command. It stops the command and what it started at the timeout, and also when Pots dies: its
@@ -39,17 +41,14 @@ const SUPERVISOR_GRACE_MS = 2_000;
 const SUPERVISOR = [
   'const { spawn, spawnSync } = require("node:child_process");',
   "const [timeoutMs, program, ...args] = process.argv.slice(1);",
-  "const child = spawn(program, args, {",
-  '  stdio: ["ignore", "inherit", "inherit"],',
-  '  detached: process.platform !== "win32",',
-  "  windowsHide: true,",
-  "});",
+  "let child;",
+  "let timer;",
   "let done = false;",
-  "const stop = (code) => {",
+  "const stop = (code, kill) => {",
   "  if (done) return;",
   "  done = true;",
-  "  clearTimeout(timer);",
-  "  if (child.pid !== undefined) {",
+  "  if (timer) clearTimeout(timer);",
+  "  if (kill && child && child.pid !== undefined) {",
   '    if (process.platform === "win32") {',
   '      try { spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }); } catch {}',
   "    } else {",
@@ -58,13 +57,21 @@ const SUPERVISOR = [
   "  }",
   "  process.exit(code);",
   "};",
-  'const timer = setTimeout(() => stop(124), Number(timeoutMs));',
-  'process.stdin.on("end", () => stop(1));',
-  'process.stdin.on("close", () => stop(1));',
+  // A terminal's Ctrl+C reaches the whole group, the supervisor too: it stops the command, which is in one of its own.
+  'process.on("SIGTERM", () => stop(1, true));',
+  'process.on("SIGINT", () => stop(1, true));',
+  'process.on("SIGHUP", () => stop(1, true));',
+  'process.stdin.on("end", () => stop(1, true));',
+  'process.stdin.on("close", () => stop(1, true));',
   "process.stdin.resume();",
-  'process.on("SIGTERM", () => stop(1));',
-  'child.on("error", () => stop(1));',
-  'child.on("exit", (code) => stop(code === null ? 1 : code));',
+  "child = spawn(program, args, {",
+  '  stdio: ["ignore", "inherit", "inherit"],',
+  '  detached: process.platform !== "win32",',
+  "  windowsHide: true,",
+  "});",
+  'timer = setTimeout(() => stop(124, true), Number(timeoutMs));',
+  'child.on("error", () => stop(1, false));',
+  'child.on("exit", (code) => stop(code === null ? 1 : code, false));',
   "",
 ].join("\n");
 
@@ -175,8 +182,8 @@ function stopSupervisor(child: ChildProcess): void {
   }
 }
 
-/** What running the command gave: its output, or why it gave none. */
-type Ran = { readonly output: string } | { readonly error: string };
+/** What running the command gave: its output, or why it gave none. stopped: the bot stopped it, not a failure to report. */
+type Ran = { readonly output: string } | { readonly error: string; readonly stopped?: true };
 
 /** Run the command without a shell, and stop it and what it started at its timeout. */
 function run(command: readonly string[], argument: string, timeoutMs: number, environment: InjectEnvironment): Promise<Ran> {
@@ -201,9 +208,13 @@ function run(command: readonly string[], argument: string, timeoutMs: number, en
     const abort = () => {
       if (child) {
         stopSupervisor(child);
-        finish({ error: "it was stopped" });
+        finish({ error: "it was stopped", stopped: true });
       }
     };
+    if (environment.signal?.aborted) {
+      finish({ error: "it was stopped", stopped: true });
+      return;
+    }
     try {
       child = spawn(process.execPath, ["-e", SUPERVISOR, String(timeoutMs), command[0]!, ...command.slice(1), argument], {
         env: environment.env,
@@ -217,6 +228,9 @@ function run(command: readonly string[], argument: string, timeoutMs: number, en
       return;
     }
     running.add(child);
+    // Before anything can go wrong: a spawn that fails (a missing folder, a resource limit) must not be an unhandled
+    // error that ends the gateway.
+    child.on("error", (error) => finish({ error: error.message }));
     if (environment.signal?.aborted) {
       abort();
       return;
@@ -237,11 +251,10 @@ function run(command: readonly string[], argument: string, timeoutMs: number, en
     timer = setTimeout(() => {
       stopSupervisor(child!);
       finish({ error: `it did not end within ${timeoutMs} ms` });
-    }, timeoutMs + SUPERVISOR_GRACE_MS);
+    }, Math.min(timeoutMs + SUPERVISOR_GRACE_MS, MAX_TIMER_MS));
     timer.unref?.();
     child.stdout!.on("data", (chunk: Buffer) => out.write(chunk));
     child.stderr!.on("data", (chunk: Buffer) => err.write(chunk));
-    child.on("error", (error) => finish({ error: error.message }));
     child.on("exit", (code, signal) => {
       // A helper that inherited the pipes can hold them after the command ended: give the last output a moment, then
       // let go of them, so a command that leaves something running cannot hold the wake.
@@ -274,6 +287,8 @@ export async function injectText(
   const argument = (event?.text ?? "").slice(0, INJECT_EVENT_MAX);
   const ran = await run(setting.command, argument, setting.timeoutMs, environment);
   if ("error" in ran) {
+    // The bot stopping is not a failure of the command.
+    if (ran.stopped) return undefined;
     // One line, so a program's own output cannot look like the wake's lines.
     const error = environment.mask(ran.error).replace(/\s+/g, " ").trim();
     if (setting.onError === "log") environment.print("inject command failed", { error });

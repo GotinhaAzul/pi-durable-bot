@@ -169,8 +169,8 @@ RecordWake(d) ==
     /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, text, wakes, woken, queue, batch, crashes, injected>>
 
 \* target.deliver's inject step: run bot.json's command once for the wake ID. The attempt is durable before the command
-\* runs, so a crash here loses only what it would have added, and a delivery again does not run it. The whole wake text
-\* is kept once it is ready, so a delivery again gives and stores the same text.
+\* runs, so a crash here loses only what it would have added, and a delivery again does not run it. The wake's row in
+\* bot_wakes is written before the agent gets it, with its submission filled in after, so a delivery again uses that text.
 Inject(d) ==
     /\ d \in deciding
     /\ d.step = "inject"

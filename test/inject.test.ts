@@ -148,8 +148,10 @@ describe("bot.json inject", { timeout: 90_000 }, () => {
     await gateway.start();
     await apply((definition) => ({ ...definition, inject: { command: [process.execPath, script, counter] } }));
 
+    // The wake row is written before the agent, but recording its submission fails after the agent got it: the waker
+    // hands the same wake over again.
     const db = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: 5_000 });
-    db.exec("CREATE TRIGGER fail_wake BEFORE INSERT ON bot_wakes BEGIN SELECT RAISE(ABORT, 'test'); END");
+    db.exec("CREATE TRIGGER fail_submission BEFORE UPDATE OF submission ON bot_wakes BEGIN SELECT RAISE(ABORT, 'test'); END");
     db.close();
 
     gateway.say("general", "alice", `@${ME} keep this`);
@@ -163,12 +165,12 @@ describe("bot.json inject", { timeout: 90_000 }, () => {
     // The attempt is older than the cleanup an earlier version had, and the command changed: the wake still uses what
     // it got the first time.
     const old = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: 5_000 });
-    old.exec("UPDATE bot_wake_inject SET at = 1; DROP TRIGGER fail_wake;");
+    old.exec("UPDATE bot_wake_inject SET at = 1; DROP TRIGGER fail_submission;");
     old.close();
     writeFileSync(definitionFile(), JSON.stringify({ ...readDefinition(), inject: { command: [process.execPath, "-e", "process.stdout.write('OTHER')"] } }));
 
     await gateway.start();
-    await waitFor(() => gateway.query("SELECT 1 AS x FROM bot_wakes").length === 1, { what: "the wake stored after the restart" });
+    await waitFor(() => gateway.query("SELECT 1 AS x FROM bot_wakes WHERE submission IS NOT NULL").length === 1, { what: "the wake stored after the restart" });
     await waitFor(() => gateway.sent().length === 1, { what: "the reply after the restart" });
     expect(count()).toBe("1");
     expect(lastWake()).toBe(first);
