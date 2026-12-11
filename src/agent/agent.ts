@@ -1254,6 +1254,18 @@ export class Agent {
     return last !== undefined && last.role !== "assistant";
   }
 
+  /**
+   * The main conversation's last message when the model ended its run with text rather than a tool call: the answer it
+   * may have left unsent. Undefined when the last message is not the assistant's, or its text is empty.
+   */
+  async finalText(): Promise<string | undefined> {
+    const last = (await this.#root.context(context)).messages.at(-1);
+    // An aborted answer was cut off, not given: a stop, or a run cut off, must not post it.
+    if (last?.role !== "assistant" || last.stopReason === "aborted") return undefined;
+    const text = last.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+    return text.trim() ? text : undefined;
+  }
+
   /** The submissions the main conversation's run works on and those queued behind it, which wait for its model too. */
   async waitingInputs(): Promise<string[]> {
     const inbox = await this.#harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, context);

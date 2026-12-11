@@ -312,22 +312,32 @@ export class Bot implements WakeTarget {
       print: (message, data) => this.#print(message, data),
     });
     this.#typingRun = this.#agent.runInputs ?? [];
-    // The run the last process left unfinished, so its end is seen too.
+    // The run the last process left unfinished, so its end is seen too. Its sends are not in this process's #touched:
+    // its final text is not saved, as when in doubt Pots does not send.
     let working: readonly string[] = this.#agent.runInputs ?? [];
+    let recovered = working.length > 0;
     this.#agent.onRunChange((inputs) => {
+      // The places the run touched, before its end clears them: its check reads them to know whether it answered.
+      const touched = new Set(this.#touched);
       if (!inputs) this.#touched.clear();
       this.#print(inputs ? "agent working" : "agent idle", inputs ? { inputs } : {});
       this.#followRun(inputs);
       // A run grows by the inputs that come while it works, and it ended when its first input changes: pi-durable can
       // end one run and start the next in one commit, with no idle between.
       const ran = working.length > 0 && inputs?.[0] !== working[0] ? working : undefined;
+      const wasRecovered = recovered;
+      if (ran) recovered = false;
       working = inputs ?? [];
       if (!ran) return;
       void this.#agent.runError(ran).then((error) => {
         if (!error) {
           this.#mayCarryOn = false;
           this.#carryOnAfter = false;
-          return;
+          // A next run starting in the same commit may have changed the conversation already: its own end sees it.
+          if (inputs !== undefined || wasRecovered) return;
+          return this.#saveFinalText(ran, touched).catch((failure: unknown) => {
+            this.#print("could not save the model's final text", { error: String(failure) });
+          });
         }
         this.#lastError = { at: Date.now(), error };
         this.#print("agent run failed", { error });
@@ -1203,6 +1213,26 @@ export class Bot implements WakeTarget {
     this.#touch(sent.place);
     if (sent.place) this.#answered(sent.place, (typing) => typing.wanted <= started);
     return sent;
+  }
+
+  /**
+   * A run ended without an error in a place whose people wait for an answer, and left its answer as the conversation's
+   * last text instead of calling send: post it there once, as the bot's own message. Not when the run sent or reacted
+   * there, when it took wakes from more than one such place, or when a page turn or a stop left something else last.
+   */
+  async #saveFinalText(inputs: readonly string[], touched: ReadonlySet<Address>): Promise<void> {
+    const places = await this.#sql.all<{ place: string }>(
+      "SELECT DISTINCT place FROM bot_wakes WHERE place IS NOT NULL AND reason IN ('dm', 'mention', 'interaction') AND submission IN (SELECT value FROM json_each(?))",
+      JSON.stringify(inputs),
+    );
+    if (places.length !== 1) return;
+    const place = places[0]!.place;
+    if (touched.has(place)) return;
+    const text = await this.#agent.finalText();
+    if (!text || this.#agent.runInputs) return;
+    const sendId = `auto:${inputs[0]}`;
+    const sent = await this.send(place, text, sendId);
+    this.#print("saved the model's final text as a message", { place: sent.place ?? place, sendId });
   }
 
   /**

@@ -239,7 +239,7 @@ describe("code mode and MCP servers", { timeout: 90_000 }, () => {
     writeFileSync(gate, "");
     await waitFor(() => shouts().length === 2, { what: "the script's result after the restart" });
     gateway.say("general", "alice", `@${ME} hello`);
-    await waitFor(() => gateway.sent().length === 1, { what: "the reply after the restart" });
+    await waitFor(() => gateway.sent().some((record) => record.text === "ack"), { what: "the reply after the restart" });
     const after = mainRequests().slice(first);
     expect(after.length).toBeGreaterThanOrEqual(3);
     for (const request of after) {
