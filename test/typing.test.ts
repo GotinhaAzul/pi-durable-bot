@@ -149,9 +149,9 @@ describe("typing while the bot works", { timeout: 60_000 }, () => {
     expect(steps().slice(4)).toEqual(["show test:#ops/m-42", "stop test:#ops/m-42"]);
   });
 
-  it("stops when the run ends without a send", async () => {
-    await setUp();
-    const id = gateway.say("general", "alice", `@${ME} please stay quiet`);
+  it("stops when the run ends without a send where the bot may stay quiet", async () => {
+    await setUp({ judge: "main" });
+    const id = gateway.say("general", "alice", "the pricing page is old; please stay quiet");
     await waitFor(() => stopped(), { what: "the stop" });
     expect(steps()).toEqual([`show test:#general/${id}`, `stop test:#general/${id}`]);
     expect(gateway.sent()).toEqual([]);
