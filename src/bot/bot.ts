@@ -340,7 +340,8 @@ export class Bot implements WakeTarget {
           this.#mayCarryOn = false;
           this.#carryOnAfter = false;
           // A next run starting in the same commit may have changed the conversation already: its own end sees it.
-          if (inputs !== undefined || wasRecovered) return;
+          if (inputs !== undefined) return this.#skipFinalText("the next run has started");
+          if (wasRecovered) return this.#skipFinalText("the run was already going when this process started");
           return this.#saveFinalText(ran, touched).catch((failure: unknown) => {
             this.#print("could not save the model's final text", { error: String(failure) });
           });
@@ -1243,20 +1244,32 @@ export class Bot implements WakeTarget {
    * A run ended without an error in a place whose people wait for an answer, and left its answer as the conversation's
    * last text instead of calling send: post it there once, as the bot's own message. Not when the run sent or reacted
    * there, when it took wakes from more than one such place, or when a page turn or a stop left something else last.
+   * A steer counts only in a DM: people in a group may be talking among themselves.
    */
   async #saveFinalText(inputs: readonly string[], touched: ReadonlySet<Address>): Promise<void> {
     const places = await this.#sql.all<{ place: string }>(
-      "SELECT DISTINCT place FROM bot_wakes WHERE place IS NOT NULL AND reason IN ('dm', 'mention', 'interaction') AND submission IN (SELECT value FROM json_each(?))",
+      `SELECT DISTINCT w.place AS place
+         FROM bot_wakes w LEFT JOIN gw_places p ON p.address = w.place
+        WHERE w.place IS NOT NULL
+          AND (w.reason IN ('dm', 'mention', 'interaction') OR (w.reason = 'steer' AND p.kind = 'dm'))
+          AND w.submission IN (SELECT value FROM json_each(?))`,
       JSON.stringify(inputs),
     );
-    if (places.length !== 1) return;
+    if (places.length === 0) return this.#skipFinalText("no place");
+    if (places.length > 1) return this.#skipFinalText("more than one place");
     const place = places[0]!.place;
-    if (touched.has(place)) return;
+    if (touched.has(place)) return this.#skipFinalText("the run touched it", place);
     const text = await this.#agent.finalText();
-    if (!text || this.#agent.runInputs) return;
+    if (!text) return this.#skipFinalText("empty text", place);
+    if (this.#agent.runInputs) return this.#skipFinalText("a new run has started", place);
     const sendId = `auto:${inputs[0]}`;
     const sent = await this.send(place, text, sendId);
     this.#print("saved the model's final text as a message", { place: sent.place ?? place, sendId });
+  }
+
+  /** Why the model's final text was not saved, for the log: the place and the reason, never the text. */
+  #skipFinalText(why: string, place?: Address): void {
+    this.#print("did not save the model's final text", { ...(place ? { place } : {}), why });
   }
 
   /**
