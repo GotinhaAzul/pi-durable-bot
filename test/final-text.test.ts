@@ -73,11 +73,13 @@ describe("the model's final text", { timeout: 60_000 }, () => {
   it("is posted once in the DM where people wait for the answer", async () => {
     await setUp();
     const before = idle();
-    gateway.say("dm-alice", "alice", "say it in text, please");
+    const asked = gateway.say("dm-alice", "alice", "say it in text, please");
     const saved = () => gateway.output.some((line) => line.message === "saved the model's final text as a message" && line.place === "test:#dm-alice" && String(line.sendId).startsWith("auto:"));
     await waitFor(() => saved() && idle() > before, { what: "the saved answer" });
     expect(gateway.sent()[0]).toMatchObject({ place: "dm-alice", text: "the answer is 42" });
     expect(gateway.sent()[0]!.send_id).toMatch(/^auto:\d+$/);
+    // Pots' own line answers the message people waited on: an email channel makes that an automatic reply.
+    expect(gateway.query("SELECT answering FROM gw_outbox WHERE send_id LIKE 'auto:%'")).toEqual([{ answering: `test:#dm-alice/${asked}` }]);
     expect(saved()).toBe(true);
     await pause(1_000);
     expect(gateway.sent()).toHaveLength(1);

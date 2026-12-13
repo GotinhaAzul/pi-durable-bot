@@ -23,7 +23,7 @@ import { openResources } from "../agent/resources.ts";
 import { CommandScopes, scopeSupport } from "../agent/scopes.ts";
 import type { CacheWarmingMode } from "../agent/warming.ts";
 import { loadChannel, validateChannel } from "../channels/load.ts";
-import type { Address, ChannelAdapter, ChannelConfig } from "../core/channel.ts";
+import type { Address, AutomaticLine, ChannelAdapter, ChannelConfig } from "../core/channel.ts";
 import { MEMORY_DIR, POTS_HOME, SECRETS_DIR } from "../core/home.ts";
 import { carriesOn, endedBy, endedLine, type OutageLines, outageLines, stopOf, waitingLine } from "../core/outage.ts";
 import { KnownSecrets } from "../core/secrets.ts";
@@ -1229,12 +1229,15 @@ export class Bot implements WakeTarget {
 
   // ---- Actions, for the agent's tools and the command line ----
 
-  /** trace: the agent's tool call, when the action comes from one. */
-  async send(to: Address, text: string, sendId: string, trace?: TelemetrySpan) {
+  /**
+   * trace: the agent's tool call, when the action comes from one. line: Pots' own automatic line, and the message it
+   * answers.
+   */
+  async send(to: Address, text: string, sendId: string, trace?: TelemetrySpan, line?: AutomaticLine) {
     if (LINE_ID.test(sendId)) throw new Error(`send ID ${JSON.stringify(sendId)}: IDs that start with stuck:, paused:, ended: or unchecked: are Pots' own lines`);
     const started = Date.now();
     // The wakes the agent works on now: the send links to them.
-    const sent = await this.#gateway.send(sendId, to, text, this.#agent.runInputs ?? [], trace);
+    const sent = await this.#gateway.send(sendId, to, text, this.#agent.runInputs ?? [], trace, line);
     this.#touch(sent.place);
     if (sent.place) this.#answered(sent.place, (typing) => typing.wanted <= started);
     return sent;
@@ -1247,23 +1250,29 @@ export class Bot implements WakeTarget {
    * A steer counts only in a DM: people in a group may be talking among themselves.
    */
   async #saveFinalText(inputs: readonly string[], touched: ReadonlySet<Address>): Promise<void> {
-    const places = await this.#sql.all<{ place: string }>(
-      `SELECT DISTINCT w.place AS place
+    const rows = await this.#sql.all<{ place: string; answering: string | null }>(
+      `SELECT w.place AS place, w.at_address AS answering
          FROM bot_wakes w LEFT JOIN gw_places p ON p.address = w.place
         WHERE w.place IS NOT NULL
           AND (w.reason IN ('dm', 'mention', 'interaction') OR (w.reason = 'steer' AND p.kind = 'dm'))
-          AND w.submission IN (SELECT value FROM json_each(?))`,
+          AND w.submission IN (SELECT value FROM json_each(?))
+        ORDER BY w.at`,
       JSON.stringify(inputs),
     );
-    if (places.length === 0) return this.#skipFinalText("no place");
-    if (places.length > 1) return this.#skipFinalText("more than one place");
-    const place = places[0]!.place;
+    // Each place once, answering its newest wake: on email that is the message the answer replies to.
+    const places = new Map<Address, Address | undefined>();
+    for (const row of rows) places.set(row.place, row.answering ?? places.get(row.place));
+    if (places.size === 0) return this.#skipFinalText("no place");
+    if (places.size > 1) return this.#skipFinalText("more than one place");
+    const [place, answering] = [...places][0]!;
     if (touched.has(place)) return this.#skipFinalText("the run touched it", place);
     const text = await this.#agent.finalText();
     if (!text) return this.#skipFinalText("empty text", place);
     if (this.#agent.runInputs) return this.#skipFinalText("a new run has started", place);
     const sendId = `auto:${inputs[0]}`;
-    const sent = await this.send(place, text, sendId);
+    // As Pots' own line: a channel where an answer names its own recipients (email) makes it an automatic reply to the
+    // message people waited on. Others post it as any message.
+    const sent = await this.send(place, text, sendId, undefined, answering ? { answering } : undefined);
     this.#print("saved the model's final text as a message", { place: sent.place ?? place, sendId });
   }
 
